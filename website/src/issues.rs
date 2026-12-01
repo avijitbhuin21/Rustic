@@ -234,12 +234,16 @@ fn db_err(e: sqlx::Error) -> Response {
 /// `X-Forwarded-For` and `X-Real-IP` and writes its own, so the first hop is
 /// the connecting address. Only `X-Real-IP` is in Railway's documentation.
 pub(crate) fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> IpAddr {
+    // Railway's edge drops client-sent X-Real-IP / X-Forwarded-For and sets its
+    // own (verified Dec 2026): X-Real-IP is the client, XFF is "client, internal hop".
+    let parse = |v: &str| v.trim().parse::<IpAddr>().ok();
     headers
-        .get("x-forwarded-for")
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .and_then(|v| v.trim().parse().ok())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()))
+        .and_then(parse)
+        .or_else(|| {
+            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).and_then(parse)
+        })
         .unwrap_or_else(|| addr.ip())
 }
 
@@ -828,7 +832,9 @@ mod tests {
         let addr: SocketAddr = "10.0.0.1:1234".parse().unwrap();
         let mut h = HeaderMap::new();
         assert_eq!(client_ip(&h, addr), "10.0.0.1".parse::<IpAddr>().unwrap());
-        h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.4, 10.0.0.1"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.4, 152.233.68.97"));
         assert_eq!(client_ip(&h, addr), "198.51.100.4".parse::<IpAddr>().unwrap());
+        h.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_ip(&h, addr), "203.0.113.9".parse::<IpAddr>().unwrap());
     }
 }

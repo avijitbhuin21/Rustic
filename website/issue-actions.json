@@ -49,6 +49,7 @@
     { "id": "2026-12-02-fix-24", "op": "fix", "issue": 24 },
     { "id": "2026-12-02-fix-25", "op": "fix", "issue": 25 },
     { "id": "2026-12-02-fix-26", "op": "fix", "issue": 26 },
-    { "id": "2026-12-02-fix-27", "op": "fix", "issue": 27 }
+    { "id": "2026-12-02-fix-27", "op": "fix", "issue": 27 },
+    { "id": "2026-12-02-release-0.8.7", "op": "release", "version": "0.8.7" }
   ]
 }
