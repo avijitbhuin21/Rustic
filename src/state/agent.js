@@ -3703,10 +3703,19 @@ export const useAgent = create((set, get) => ({
         set({ _lastMcpConsentHash: hash });
         const dir = String(p?.projectPath || '').replace(/[\\/]\.mcp\.json$/, '');
         const name = dir.split(/[\\/]/).filter(Boolean).pop() || 'this project';
+        // Closed once with the X = never again for this file content. A changed
+        // file has a new hash, so a real change still asks.
+        const seenKey = `rustic.mcpConsentDismissed:${dir}:${hash}`;
+        try {
+          if (localStorage.getItem(seenKey)) return;
+        } catch { /* storage unavailable: just show it */ }
         toast.warning(`${name} has an .mcp.json that needs your approval`, {
           id: `mcp-consent-${hash || name}`,
           description: 'MCP servers from this project are not loaded until you review and approve them.',
           duration: 15000,
+          onDismiss: () => {
+            try { localStorage.setItem(seenKey, '1'); } catch { /* ignore */ }
+          },
           action: {
             label: 'Review',
             onClick: () =>

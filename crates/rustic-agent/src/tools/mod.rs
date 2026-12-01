@@ -7,6 +7,7 @@ pub mod history;
 pub mod media_tools;
 pub mod notebook;
 pub mod pdf_edit;
+pub mod pdf_tools;
 pub mod pdf_worker;
 pub mod peer_tools;
 pub mod search;
@@ -605,6 +606,8 @@ impl BuiltinTools {
                 | "edit_file"
                 | "move_file"
                 | "edit_notebook"
+                | "pdf_inspect"
+                | "pdf_edit"
                 | "list_directory"
                 | "run_command"
                 | "read_terminal_output"
@@ -651,6 +654,7 @@ impl BuiltinTools {
         matches!(
             name,
             "read_file"
+                | "pdf_inspect"
                 | "list_directory"
                 | "grep_search"
                 | "glob"
@@ -715,6 +719,7 @@ impl BuiltinTools {
         let mut defs = Vec::new();
         defs.extend(file_ops::definitions());
         defs.extend(notebook::definitions());
+        defs.extend(pdf_tools::definitions());
         defs.extend(terminal::definitions(available_shells));
         defs.extend(search::definitions());
         defs.extend(skill_tools::definitions());
@@ -752,6 +757,7 @@ impl ToolExecutor for BuiltinTools {
                 file_ops::execute(name, params, context).await
             }
             "edit_notebook" => notebook::execute(params, context).await,
+            "pdf_inspect" | "pdf_edit" => pdf_tools::execute(name, params, context).await,
             "run_command" | "read_terminal_output" | "kill_terminal" | "list_all_terminals" => {
                 terminal::execute(name, tool_use_id, params, context).await
             }

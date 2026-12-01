@@ -1,5 +1,5 @@
 {
-  "_help": "Moderation for the public issue tracker, applied on every deploy. Each action runs once (tracked by its unique id; never reuse one). op: close | reopen | delete. Example: { \"id\": \"2026-11-05-close-12\", \"op\": \"close\", \"issue\": 12, \"resolution\": \"Fixed in v0.7.9\" }",
+  "_help": "Moderation for the public issue tracker, applied on every deploy. Each action runs once (tracked by its unique id; never reuse one). Statuses: open, fixed (fixed in source, not released yet), closed (released, or closed without a fix). ops: fix {issue, resolution} | release {version, issue?} (no issue = every fixed issue) | close {issue, resolution, version?} | reopen {issue} | delete {issue}. Example: { \"id\": \"2026-12-02-fix-28\", \"op\": \"fix\", \"issue\": 28, \"resolution\": \"...\" }, then after publishing: { \"id\": \"2026-12-09-release-0.8.8\", \"op\": \"release\", \"version\": \"0.8.8\" }",
   "actions": [
     { "id": "2026-11-18-close-3", "op": "close", "issue": 3, "resolution": "Fixed in v0.8.3: agent commands on macOS/Linux now run as one unit between output markers, so output is no longer dropped, garbled or mixed with shell prompts." },
     { "id": "2026-11-18-close-4", "op": "close", "issue": 4, "resolution": "Fixed in v0.8.3: a task paused on a long-running tool is no longer evicted from the chat view, so its history stays visible." },
@@ -20,6 +20,35 @@
     { "id": "2026-11-23-close-19", "op": "close", "issue": 19, "resolution": "Fixed in source, ships in v0.8.6: closed agent terminals now have their shell terminated and collected instead of being left behind, a deleted chat closes its agent terminals, and the app raises its open-file limit at startup (macOS starts apps at 256)." },
     { "id": "2026-11-23-close-20", "op": "close", "issue": 20, "resolution": "Fixed in source, ships in v0.8.6: files that cannot be opened are reported. If nothing could be read the search returns an error, otherwise the result says it is incomplete and lists up to ten paths." },
     { "id": "2026-11-23-close-21", "op": "close", "issue": 21, "resolution": "Fixed in source, ships in v0.8.6: an agent that cannot finish a goal can end its turn with a blocked marker and a reason. The loop then stops without an evaluator pass and the goal shows as blocked with that reason. Sending a message clears the goal; a new /goal starts the loop again. A turn cap and repetition detection were not added." },
-    { "id": "2026-11-23-close-22", "op": "close", "issue": 22, "resolution": "Fixed in source, ships in v0.8.6. The cause was not image caching: when one response held a command followed by a file read, every read ran before the command, so the read saw the file from before it was rewritten (or not yet created). Reads sent after a write or command now run after it, in the order sent." }
+    { "id": "2026-11-23-close-22", "op": "close", "issue": 22, "resolution": "Fixed in source, ships in v0.8.6. The cause was not image caching: when one response held a command followed by a file read, every read ran before the command, so the read saw the file from before it was rewritten (or not yet created). Reads sent after a write or command now run after it, in the order sent." },
+    { "id": "2026-12-01-close-23", "op": "close", "issue": 23, "resolution": "Fixed in source, ships in the next release: Gemini Omni Flash is only served by the Interactions API, not Veo's predictLongRunning. gemini-omni models are now sent to the Interactions API (first and last frames supported) and listed as Gemini video models. duration_seconds is not sent, as the API documents no duration field." },
+    { "id": "2026-12-01-close-24", "op": "close", "issue": 24, "resolution": "Fixed in source, ships in the next release: when two MCP servers expose the same tool name, only the first one (by server id, matching how calls are routed) is added to the tool list, so requests no longer carry duplicate names. The other server's same-named tool cannot be called by that name." },
+    { "id": "2026-12-01-close-25", "op": "close", "issue": 25, "resolution": "Fixed in source, ships in the next release: the #11 conversion only knew the schemas of MCP servers connected when the run started, so a server added mid-run got no conversion. The schema is now taken from the server the call is routed to." },
+    { "id": "2026-12-01-close-26", "op": "close", "issue": 26, "resolution": "Fixed in source, ships in the next release: the dialog focused the Deny button when it opened, so Enter pressed Deny. Approve now gets focus, so Enter approves and Esc still denies." },
+    { "id": "2026-12-01-close-27", "op": "close", "issue": 27, "resolution": "Fixed in source, ships in the next release. Same cause as #25: the server was added mid-run, so its array and number arguments went out as strings, and TinyFish rejects invalid parameters with HTTP 400. Calls now use the routed server's schema, and a failed remote request now includes the server's error message instead of only the status." },
+    { "id": "2026-12-02-backfill-release-3", "op": "release", "issue": 3, "version": "0.8.3" },
+    { "id": "2026-12-02-backfill-release-4", "op": "release", "issue": 4, "version": "0.8.3" },
+    { "id": "2026-12-02-backfill-release-5", "op": "release", "issue": 5, "version": "0.8.3" },
+    { "id": "2026-12-02-backfill-release-6", "op": "release", "issue": 6, "version": "0.8.3" },
+    { "id": "2026-12-02-backfill-release-7", "op": "release", "issue": 7, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-9", "op": "release", "issue": 9, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-10", "op": "release", "issue": 10, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-11", "op": "release", "issue": 11, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-12", "op": "release", "issue": 12, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-13", "op": "release", "issue": 13, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-14", "op": "release", "issue": 14, "version": "0.8.5" },
+    { "id": "2026-12-02-backfill-release-15", "op": "release", "issue": 15, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-16", "op": "release", "issue": 16, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-17", "op": "release", "issue": 17, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-18", "op": "release", "issue": 18, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-19", "op": "release", "issue": 19, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-20", "op": "release", "issue": 20, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-21", "op": "release", "issue": 21, "version": "0.8.6" },
+    { "id": "2026-12-02-backfill-release-22", "op": "release", "issue": 22, "version": "0.8.6" },
+    { "id": "2026-12-02-fix-23", "op": "fix", "issue": 23 },
+    { "id": "2026-12-02-fix-24", "op": "fix", "issue": 24 },
+    { "id": "2026-12-02-fix-25", "op": "fix", "issue": 25 },
+    { "id": "2026-12-02-fix-26", "op": "fix", "issue": 26 },
+    { "id": "2026-12-02-fix-27", "op": "fix", "issue": 27 }
   ]
 }

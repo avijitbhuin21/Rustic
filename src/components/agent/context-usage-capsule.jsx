@@ -1,7 +1,12 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { ArrowUp } from 'lucide-react';
 import { useAgent } from '@/state/agent';
 import { useCustomModels } from '@/state/custom-models';
+import {
+  useOpenRouterProviders,
+  useOpenRouterAllowlist,
+  effectiveOpenRouterLimits,
+} from '@/state/openrouter';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { AgentMascot } from './agent-mascot';
@@ -69,6 +74,18 @@ export function useContextUsage() {
   const selectedModel = useAgent((s) => s.selectedModel);
   const builtinModels = useAgent((s) => s.models);
   const customMap = useCustomModels((s) => s.models);
+  const orProviders = useOpenRouterProviders((s) => s.byModel[selectedModel]);
+  const orAllowed = useOpenRouterAllowlist((s) => s.byModel[selectedModel]);
+  const loadOrProviders = useOpenRouterProviders((s) => s.load);
+  const loadOrAllowlist = useOpenRouterAllowlist((s) => s.load);
+  const isOpenRouter = customMap?.[selectedModel]?.provider === 'OpenRouter';
+
+  useEffect(() => {
+    if (!isOpenRouter) return;
+    loadOrAllowlist().then((map) => {
+      if (map?.[selectedModel]?.length) loadOrProviders({ modelId: selectedModel });
+    });
+  }, [isOpenRouter, selectedModel, loadOrAllowlist, loadOrProviders]);
 
   // Fallback spec for when no live event has arrived yet this session.
   const spec = useMemo(() => {
@@ -78,10 +95,19 @@ export function useContextUsage() {
     }
     const custom = customMap?.[selectedModel];
     if (custom?.contextWindow) {
+      if (custom.provider === 'OpenRouter') {
+        const eff = effectiveOpenRouterLimits(
+          custom.contextWindow,
+          custom.maxOutputTokens || 0,
+          orProviders,
+          orAllowed,
+        );
+        return { ctx: eff.ctx, maxOut: eff.maxOut };
+      }
       return { ctx: custom.contextWindow, maxOut: custom.maxOutputTokens || 0 };
     }
     return null;
-  }, [builtinModels, customMap, selectedModel]);
+  }, [builtinModels, customMap, selectedModel, orProviders, orAllowed]);
 
   return useMemo(() => {
     if (live?.threshold > 0) {

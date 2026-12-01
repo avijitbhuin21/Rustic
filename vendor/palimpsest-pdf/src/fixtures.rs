@@ -94,6 +94,31 @@ pub(crate) fn rotated() -> Vec<u8> {
     )
 }
 
+/// One page with a table cell as Word exports it: a ruled box, and a clip group
+/// just wide enough for the word inside it. "frog" at 12pt Helvetica is 20.68pt wide
+/// and "tiger" 23.34pt; the clip ends 21pt after the text starts.
+pub(crate) fn cell() -> Vec<u8> {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let font_id = doc.add_object(helvetica());
+    let resources = dictionary! { "Font" => dictionary! { "F1" => font_id } };
+    let content = b"0.5 w 98 494 24 20 re S\n\
+        q 99 495 22 18 re W n BT /F1 12 Tf 100 500 Td (frog) Tj ET Q\n\
+        BT /F1 12 Tf 100 460 Td (Below the cell) Tj ET\n";
+    page_pdf(content, resources, dictionary! {}, doc)
+}
+
+/// One page with a filled box, a dashed stroked triangle, a hairline rule and a line of text.
+pub(crate) fn shapes() -> Vec<u8> {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let font_id = doc.add_object(helvetica());
+    let resources = dictionary! { "Font" => dictionary! { "F1" => font_id } };
+    let content = b"1 0 0 rg 100 600 80 40 re f\n\
+        q 2 w [4 2] 0 d 0 0 1 RG 300 600 m 360 600 l 330 650 l h S Q\n\
+        72 550 m 400 550 l S\n\
+        BT /F1 12 Tf 72 500 Td (Caption) Tj ET\n";
+    page_pdf(content, resources, dictionary! {}, doc)
+}
+
 /// One page drawn only with path operators, as a design tool exports outlined text.
 pub(crate) fn outlined() -> Vec<u8> {
     let mut content = Vec::new();
@@ -301,6 +326,103 @@ pub(crate) fn tiny_font(fs_type: u16) -> Vec<u8> {
         out.extend_from_slice(data);
         out.resize(out.len().next_multiple_of(4), 0);
     }
+    out
+}
+
+/// One page with something of every kind to copy: a line of two runs in two fonts and
+/// colours, a dashed path under an `ExtGState`, an image, text in a form whose `F1` is
+/// another font than the page's `F1`, a word its clip cuts, and a box filled with a
+/// shading pattern. The lower half of the page is empty.
+pub(crate) fn copy_sources() -> Vec<u8> {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let helv = doc.add_object(helvetica());
+    let bold = doc.add_object(
+        dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Times-Bold" },
+    );
+    let image_id = doc.add_object(grey_image());
+    let form_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 200.into(), 50.into()],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 300.into(), 700.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => courier() } },
+        },
+        b"BT /F1 10 Tf 5 5 Td (In a form) Tj ET".to_vec(),
+    ));
+    let shading = dictionary! {
+        "ShadingType" => 2,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![400.into(), 0.into(), 480.into(), 0.into()],
+        "Function" => dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1,
+        },
+    };
+    let pattern = doc.add_object(dictionary! { "PatternType" => 2, "Shading" => shading });
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => helv, "F2" => bold },
+        "XObject" => dictionary! { "Im1" => image_id, "Fm1" => form_id },
+        "ExtGState" => dictionary! { "GS1" => dictionary! { "Type" => "ExtGState", "CA" => 0.5 } },
+        "Pattern" => dictionary! { "P1" => pattern },
+    };
+    let content = b"BT /F1 12 Tf 72 750 Td (Hello ) Tj 0 0 1 rg /F2 12 Tf (world) Tj ET\n\
+        q 2 w [3 1] 0 d 0 0.5 0 RG /GS1 gs 100 650 m 200 670 l S Q\n\
+        q 100 0 0 50 300 600 cm /Im1 Do Q\n\
+        /Fm1 Do\n\
+        q 60 520 30 20 re W n 0 0 1 rg BT /F1 12 Tf 62 525 Td (Cropped) Tj ET Q\n\
+        q /Pattern cs /P1 scn 400 500 80 40 re f Q\n";
+    page_pdf(content, resources, dictionary! {}, doc)
+}
+
+/// One page whose content changes colour, line width and `ExtGState` at the outermost
+/// level after its first word, and ends inside an open `q` with a shifted matrix.
+pub(crate) fn unbalanced() -> Vec<u8> {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let font_id = doc.add_object(helvetica());
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+        "ExtGState" => dictionary! { "GS1" => dictionary! { "Type" => "ExtGState", "ca" => 0.3 } },
+    };
+    let content = b"BT /F1 12 Tf 72 750 Td (Black) Tj ET\n\
+        1 0 0 rg 3 w /GS1 gs 2 Tc\n\
+        q 1 0 0 1 50 50 cm BT /F1 12 Tf 72 600 Td (Shifted) Tj ET\n";
+    page_pdf(content, resources, dictionary! {}, doc)
+}
+
+/// Two pages with their own resources, both naming a font `F1`: Helvetica on the
+/// first, Courier on the second.
+pub(crate) fn two_pages() -> Vec<u8> {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for (font, text) in [(helvetica(), "From page one"), (courier(), "On page two")] {
+        let font_id = doc.add_object(font);
+        let content = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        kids.push(Object::Reference(doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        })));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 2,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
     out
 }
 

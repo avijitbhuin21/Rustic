@@ -22,6 +22,7 @@ pub(crate) enum WriteTool {
     CreateFile,
     EditFile,
     EditNotebook,
+    EditPdf,
     MoveFile,
     /// A conflict resolver re-applying an intent. Never itself resolved.
     Resolver,
@@ -33,6 +34,7 @@ impl WriteTool {
             WriteTool::CreateFile => "create_file",
             WriteTool::EditFile => "edit_file",
             WriteTool::EditNotebook => "edit_notebook",
+            WriteTool::EditPdf => "pdf_edit",
             WriteTool::MoveFile => "move_file",
             WriteTool::Resolver => "resolver",
         }

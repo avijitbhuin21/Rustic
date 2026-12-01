@@ -13,6 +13,10 @@ const Toaster = ({
     <Sonner
       theme={theme}
       className="toaster group"
+      position="top-right"
+      // Clears the title bar (window buttons, panel toggles) and the tab row.
+      offset={{ top: 72, right: 16 }}
+      mobileOffset={{ top: 56 }}
       closeButton
       icons={{
         success: (

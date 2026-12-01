@@ -256,7 +256,37 @@ pub(crate) fn exercise(bytes: &[u8], rng: &mut Rng) {
         let _ = doc.page_layout(page).map(|l| l.to_json());
         for _ in 0..4.min(ids.len()) {
             let id = ids[rng.below(ids.len())];
-            let _ = match rng.below(6) {
+            let _ = match rng.below(9) {
+                8 => {
+                    let others = [id, ids[rng.below(ids.len())]];
+                    let target = 1 + rng.below(doc.page_count().min(3)) as u32;
+                    doc.duplicate(page, &others, target, -12.5, 40.0).map(|d| {
+                        let _ = d.to_json();
+                    })
+                }
+                6 => {
+                    let anchors = ["nw", "n", "ne", "w", "c", "e", "sw", "s", "se"];
+                    let anchor = crate::BoxAnchor::parse(anchors[rng.below(9)]).unwrap_or_default();
+                    let options = crate::ResizeOptions {
+                        keep_aspect: rng.below(2) == 0,
+                        mode: if rng.below(2) == 0 {
+                            crate::ResizeMode::Scale
+                        } else {
+                            crate::ResizeMode::Reflow
+                        },
+                        scope: [
+                            crate::TextScope::Block,
+                            crate::TextScope::Line,
+                            crate::TextScope::Run,
+                        ][rng.below(3)],
+                    };
+                    let sizes = [0.5, 3.0, 40.0, 180.0, 2500.0, 1e12];
+                    let (w, h) = (sizes[rng.below(6)], sizes[rng.below(6)]);
+                    doc.resize_object(page, id, w, h, anchor, &options)
+                        .map(|r| {
+                            let _ = r.to_json();
+                        })
+                }
                 0 => doc.delete(page, id),
                 1 => doc.translate(page, id, 31.5, -17.25).map(|_| ()),
                 2 => doc
@@ -302,6 +332,8 @@ fn survives_mutated_files_and_random_content() {
         fixtures::clipped(),
         fixtures::paragraph(),
         fixtures::rotated(),
+        fixtures::cell(),
+        fixtures::shapes(),
         encrypt(&fixtures::rich(), ""),
     ];
     assert!(

@@ -1031,15 +1031,28 @@ export function ModelPopover({ open, onOpenChange, selection, onSelect, side = '
   // so the user never has to hand-fill the Register modal for OpenRouter.
   const autoRegisterOpenRouter = useCallback(
     async (modelId) => {
-      if (!modelId || customMap[modelId]) return;
+      if (!modelId) return;
+      const existing = customMap[modelId];
+      if (existing && existing.provider !== 'OpenRouter') return;
       let spec = orSpecs[modelId];
       if (!spec) {
         const map = await loadOrSpecs();
         spec = map?.[modelId];
       }
       if (!spec) return; // catalogue unavailable — selection still proceeds
+      // OpenRouter limits/prices aren't user-editable, so an existing entry is
+      // refreshed from the catalogue; only a custom display name is kept.
+      if (
+        existing &&
+        existing.contextWindow === spec.context_window &&
+        existing.maxOutputTokens === spec.max_output_tokens &&
+        existing.inputCost === spec.input_cost_per_m &&
+        existing.outputCost === spec.output_cost_per_m
+      ) {
+        return;
+      }
       saveCustomModel(modelId, {
-        name: spec.name || modelId,
+        name: existing?.name && existing.name !== modelId ? existing.name : spec.name || modelId,
         provider: 'OpenRouter',
         contextWindow: spec.context_window,
         maxOutputTokens: spec.max_output_tokens,
@@ -1050,14 +1063,23 @@ export function ModelPopover({ open, onOpenChange, selection, onSelect, side = '
       });
       if (isTauri()) {
         try {
-          await invoke('set_model_capabilities', {
-            modelId,
-            supportsTemperature: !!spec.supports_temperature,
-            supportsReasoningEffort: !!spec.supports_reasoning_effort,
-            supportsAdaptiveThinking: false,
-            contextWindow: spec.context_window > 0 ? spec.context_window : 0,
-            maxOutputTokens: spec.max_output_tokens > 0 ? spec.max_output_tokens : 0,
-          });
+          await invoke(
+            'set_model_capabilities',
+            existing
+              ? {
+                  modelId,
+                  contextWindow: spec.context_window > 0 ? spec.context_window : 0,
+                  maxOutputTokens: spec.max_output_tokens > 0 ? spec.max_output_tokens : 0,
+                }
+              : {
+                  modelId,
+                  supportsTemperature: !!spec.supports_temperature,
+                  supportsReasoningEffort: !!spec.supports_reasoning_effort,
+                  supportsAdaptiveThinking: false,
+                  contextWindow: spec.context_window > 0 ? spec.context_window : 0,
+                  maxOutputTokens: spec.max_output_tokens > 0 ? spec.max_output_tokens : 0,
+                },
+          );
         } catch (e) {}
       }
     },

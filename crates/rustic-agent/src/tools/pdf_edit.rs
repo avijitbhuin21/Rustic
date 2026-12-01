@@ -13,7 +13,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use palimpsest_pdf::{Document, Rect, TextOptions};
+use palimpsest_pdf::{
+    BoxAnchor, Document, ImageData, Overflow, Rect, ResizeMode, ResizeOptions, TextOptions,
+    TextScope,
+};
 use serde::{Deserialize, Serialize};
 
 /// Argv flag that puts a Rustic binary into single-shot PDF edit mode.
@@ -53,12 +56,67 @@ pub enum PdfEditOp {
         page: u32,
         id: u32,
         text: String,
+        /// `grow` (default), `shrink` or `report`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overflow: Option<String>,
     },
     ReplaceBlock {
         page: u32,
         id: u32,
         text: String,
+        /// `grow` (default), `shrink` or `report`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overflow: Option<String>,
     },
+    /// Swaps the pixels of an image object for those of an image file
+    /// (absolute path); JPEG is embedded as is, other formats are decoded.
+    ReplaceImage {
+        page: u32,
+        id: u32,
+        image: String,
+    },
+    /// Copies objects (all runs of a line together) onto `target_page`
+    /// (default: the same page), moved by `(dx, dy)`. The copies take the
+    /// page's next ids, listed in the note's `ids`.
+    Duplicate {
+        page: u32,
+        ids: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_page: Option<u32>,
+        dx: f64,
+        dy: f64,
+    },
+    Resize {
+        page: u32,
+        id: u32,
+        w: f64,
+        h: f64,
+        /// `top_left`, `top`, `top_right`, `left`, `center`, `right`,
+        /// `bottom_left` (default), `bottom`, `bottom_right`.
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        keep_aspect: bool,
+        /// `scale` (default) or `reflow`.
+        #[serde(default)]
+        mode: Option<String>,
+    },
+}
+
+/// Maps the wire name of an anchor to the engine's.
+fn parse_anchor(name: Option<&str>) -> Result<BoxAnchor, String> {
+    Ok(match name.unwrap_or("bottom_left") {
+        "top_left" => BoxAnchor::TopLeft,
+        "top" => BoxAnchor::Top,
+        "top_right" => BoxAnchor::TopRight,
+        "left" => BoxAnchor::Left,
+        "center" => BoxAnchor::Center,
+        "right" => BoxAnchor::Right,
+        "bottom_left" => BoxAnchor::BottomLeft,
+        "bottom" => BoxAnchor::Bottom,
+        "bottom_right" => BoxAnchor::BottomRight,
+        other => return Err(format!("unknown resize anchor \"{other}\"")),
+    })
 }
 
 impl PdfEditOp {
@@ -69,9 +127,58 @@ impl PdfEditOp {
             | PdfEditOp::Move { page, .. }
             | PdfEditOp::Fit { page, .. }
             | PdfEditOp::ReplaceLine { page, .. }
-            | PdfEditOp::ReplaceBlock { page, .. } => *page,
+            | PdfEditOp::ReplaceBlock { page, .. }
+            | PdfEditOp::ReplaceImage { page, .. }
+            | PdfEditOp::Duplicate { page, .. }
+            | PdfEditOp::Resize { page, .. } => *page,
         }
     }
+}
+
+/// Text options for a replace op, from the wire name of its overflow policy.
+fn text_options(overflow: Option<&str>) -> Result<TextOptions, palimpsest_pdf::Error> {
+    let overflow = match overflow.unwrap_or("grow") {
+        "grow" => Overflow::Grow,
+        "shrink" => Overflow::Shrink,
+        "report" => Overflow::Report,
+        other => {
+            return Err(palimpsest_pdf::Error::Unsupported(format!(
+                "unknown overflow \"{other}\" (use grow, shrink or report)"
+            )))
+        }
+    };
+    Ok(TextOptions {
+        overflow,
+        ..TextOptions::default()
+    })
+}
+
+/// Replaces image object `id` with the picture in the file at `image`.
+fn replace_image(
+    doc: &mut Document,
+    page: u32,
+    id: u32,
+    image: &str,
+) -> Result<(), palimpsest_pdf::Error> {
+    let unsupported = |m: String| palimpsest_pdf::Error::Unsupported(m);
+    let bytes =
+        std::fs::read(image).map_err(|e| unsupported(format!("cannot read {image}: {e}")))?;
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return doc.replace_image(page, id, ImageData::Jpeg(&bytes));
+    }
+    let decoded = ::image::load_from_memory(&bytes)
+        .map_err(|e| unsupported(format!("cannot decode {image}: {e}")))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    doc.replace_image(
+        page,
+        id,
+        ImageData::Rgba {
+            width,
+            height,
+            pixels: decoded.as_raw(),
+        },
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +191,10 @@ pub struct PdfEditRequest {
     /// Also return the edited document.
     #[serde(default)]
     pub want_pdf: bool,
+    /// More 1-based pages whose objects and layout are returned under
+    /// `"pages"`, after the edits; used by the agent's `pdf_inspect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<u32>,
 }
 
 /// The result of replaying a request.
@@ -147,6 +258,7 @@ fn apply(
     ops: &[PdfEditOp],
     page: u32,
     want_pdf: bool,
+    pages: &[u32],
 ) -> Result<PdfEditOutcome, String> {
     let mut doc = Document::from_bytes(bytes).map_err(|e| e.to_string())?;
     let types_text = |op: &PdfEditOp| {
@@ -163,7 +275,6 @@ fn apply(
     let placed = |p: palimpsest_pdf::Placement| {
         format!("{{\"lifted\":{},\"clipped\":{}}}", p.lifted, p.clipped)
     };
-    let options = TextOptions::default();
     let mut notes = Vec::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
         let note = match op {
@@ -172,21 +283,79 @@ fn apply(
             PdfEditOp::Fit { page, id, rect } => doc
                 .fit(*page, *id, Rect::new(rect[0], rect[1], rect[2], rect[3]))
                 .map(placed),
-            PdfEditOp::ReplaceLine { page, id, text } => doc
-                .replace_line(*page, *id, text, &options)
+            PdfEditOp::ReplaceLine {
+                page,
+                id,
+                text,
+                overflow,
+            } => text_options(overflow.as_deref())
+                .and_then(|o| doc.replace_line(*page, *id, text, &o))
                 .map(|e| e.to_json()),
-            PdfEditOp::ReplaceBlock { page, id, text } => doc
-                .replace_block(*page, *id, text, &options)
+            PdfEditOp::ReplaceBlock {
+                page,
+                id,
+                text,
+                overflow,
+            } => text_options(overflow.as_deref())
+                .and_then(|o| doc.replace_block(*page, *id, text, &o))
                 .map(|e| e.to_json()),
+            PdfEditOp::ReplaceImage { page, id, image } => {
+                replace_image(&mut doc, *page, *id, image).map(|()| "{}".to_string())
+            }
+            PdfEditOp::Duplicate {
+                page,
+                ids,
+                target_page,
+                dx,
+                dy,
+            } => doc
+                .duplicate(*page, ids, target_page.unwrap_or(*page), *dx, *dy)
+                .map(|d| d.to_json()),
+            PdfEditOp::Resize {
+                page,
+                id,
+                w,
+                h,
+                anchor,
+                keep_aspect,
+                mode,
+            } => {
+                let anchor =
+                    parse_anchor(anchor.as_deref()).map_err(palimpsest_pdf::Error::Unsupported);
+                let opts = ResizeOptions {
+                    keep_aspect: *keep_aspect,
+                    mode: if mode.as_deref() == Some("reflow") {
+                        ResizeMode::Reflow
+                    } else {
+                        ResizeMode::Scale
+                    },
+                    scope: TextScope::Line,
+                    ..Default::default()
+                };
+                anchor
+                    .and_then(|a| doc.resize_object(*page, *id, *w, *h, a, &opts))
+                    .map(|r| r.to_json())
+            }
         };
         notes.push(note.map_err(|e| describe(i, &e))?);
     }
     let objects = doc.page_objects(page).map_err(|e| e.to_string())?.to_json();
     let layout = doc.page_layout(page).map_err(|e| e.to_string())?.to_json();
+    let mut extra = Vec::with_capacity(pages.len());
+    let page_count = doc.page_count();
+    for &p in pages
+        .iter()
+        .filter(|&&p| p >= 1 && p as usize <= page_count)
+    {
+        let objects = doc.page_objects(p).map_err(|e| e.to_string())?.to_json();
+        let layout = doc.page_layout(p).map_err(|e| e.to_string())?.to_json();
+        extra.push(format!("{{\"objects\":{objects},\"layout\":{layout}}}"));
+    }
     let state = format!(
-        "{{\"info\":{},\"objects\":{objects},\"layout\":{layout},\"notes\":[{}]}}",
+        "{{\"info\":{},\"objects\":{objects},\"layout\":{layout},\"notes\":[{}],\"pages\":[{}]}}",
         doc.info().to_json(),
-        notes.join(",")
+        notes.join(","),
+        extra.join(",")
     );
     let pdf = if want_pdf && !ops.is_empty() {
         Some(doc.save().map_err(|e| e.to_string())?)
@@ -225,7 +394,13 @@ pub fn run_worker_if_requested() {
         Ok(b) => b,
         Err(e) => fail(EXIT_IO_FAILED, e.to_string()),
     };
-    let outcome = match apply(&bytes, &request.ops, request.page, request.want_pdf) {
+    let outcome = match apply(
+        &bytes,
+        &request.ops,
+        request.page,
+        request.want_pdf,
+        &request.pages,
+    ) {
         Ok(o) => o,
         Err(e) => fail(EXIT_EDIT_FAILED, e),
     };
@@ -245,7 +420,13 @@ pub fn edit(request: &PdfEditRequest) -> Result<PdfEditOutcome, String> {
     // serve as a worker.
     if cfg!(test) {
         let bytes = std::fs::read(&request.path).map_err(|e| e.to_string())?;
-        return apply(&bytes, &request.ops, request.page, request.want_pdf);
+        return apply(
+            &bytes,
+            &request.ops,
+            request.page,
+            request.want_pdf,
+            &request.pages,
+        );
     }
     let dir = run_worker(request)?;
     Ok(PdfEditOutcome {
@@ -267,10 +448,11 @@ pub fn edit_to_file(path: &str, ops: Vec<PdfEditOp>, dest: &Path) -> Result<u64,
         ops,
         page,
         want_pdf: true,
+        pages: Vec::new(),
     };
     if cfg!(test) {
         let bytes = std::fs::read(&request.path).map_err(|e| e.to_string())?;
-        let pdf = apply(&bytes, &request.ops, request.page, true)?
+        let pdf = apply(&bytes, &request.ops, request.page, true, &[])?
             .pdf
             .ok_or("the edits produced no document")?;
         std::fs::write(dest, &pdf).map_err(|e| e.to_string())?;
@@ -375,7 +557,7 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("testdata/pdf_edit_fixture.pdf");
 
     fn state(ops: &[PdfEditOp]) -> Value {
-        serde_json::from_str(&apply(FIXTURE, ops, 1, false).unwrap().state).unwrap()
+        serde_json::from_str(&apply(FIXTURE, ops, 1, false, &[]).unwrap().state).unwrap()
     }
 
     fn bbox(state: &Value, id: u64) -> Vec<f64> {
@@ -406,7 +588,7 @@ mod tests {
             s["layout"]["blocks"][0]["text"],
             "First line of text Second line"
         );
-        assert!(apply(FIXTURE, &[], 1, true).unwrap().pdf.is_none());
+        assert!(apply(FIXTURE, &[], 1, true, &[]).unwrap().pdf.is_none());
     }
 
     #[test]
@@ -427,6 +609,7 @@ mod tests {
             page: 1,
             id: 2,
             text: "First line of new text".into(),
+            overflow: None,
         });
         let s = state(&ops);
         assert_eq!(bbox(&s, 1), [250.0, 550.0, 350.0, 630.0]);
@@ -449,9 +632,9 @@ mod tests {
         assert_eq!(bbox(&state(&ops), 1), [250.0, 550.0, 350.0, 630.0]);
 
         // The saved document reopens and shows the same thing with no edits pending.
-        let saved = apply(FIXTURE, &ops, 1, true).unwrap().pdf.unwrap();
+        let saved = apply(FIXTURE, &ops, 1, true, &[]).unwrap().pdf.unwrap();
         let again: Value =
-            serde_json::from_str(&apply(&saved, &[], 1, false).unwrap().state).unwrap();
+            serde_json::from_str(&apply(&saved, &[], 1, false, &[]).unwrap().state).unwrap();
         assert_eq!(bbox(&again, 1), [250.0, 550.0, 350.0, 630.0]);
         assert_eq!(
             again["layout"]["blocks"][0]["lines"][0]["text"],
@@ -461,10 +644,10 @@ mod tests {
 
     #[test]
     fn reports_bad_input_as_errors() {
-        assert!(apply(b"not a pdf", &[], 1, false).is_err());
-        assert!(apply(FIXTURE, &[], 9, false).is_err());
+        assert!(apply(b"not a pdf", &[], 1, false, &[]).is_err());
+        assert!(apply(FIXTURE, &[], 9, false, &[]).is_err());
         let stale = [PdfEditOp::Delete { page: 1, id: 99 }];
-        let err = apply(FIXTURE, &stale, 1, false).unwrap_err();
+        let err = apply(FIXTURE, &stale, 1, false, &[]).unwrap_err();
         assert!(err.contains("edit 1"), "{err}");
     }
 
@@ -490,7 +673,7 @@ mod tests {
         let saved = std::fs::read(&path).unwrap();
         assert_eq!(written, saved.len() as u64);
         let again: Value =
-            serde_json::from_str(&apply(&saved, &[], 1, false).unwrap().state).unwrap();
+            serde_json::from_str(&apply(&saved, &[], 1, false, &[]).unwrap().state).unwrap();
         assert_eq!(bbox(&again, 1), [250.0, 550.0, 350.0, 630.0]);
     }
 
@@ -501,8 +684,12 @@ mod tests {
             page: 1,
             id: 2,
             text: "नमस्ते".into(),
+            overflow: None,
         }];
-        assert_eq!(apply(FIXTURE, &hindi, 1, false).unwrap_err(), NEEDS_SHAPING);
+        assert_eq!(
+            apply(FIXTURE, &hindi, 1, false, &[]).unwrap_err(),
+            NEEDS_SHAPING
+        );
     }
 
     #[test]

@@ -65,6 +65,7 @@ pub fn pdf_edit(
         ops,
         page,
         want_pdf,
+        pages: Vec::new(),
     };
     let outcome = rustic_agent::tools::pdf_edit::edit(&request)?;
     Ok(PdfEditResponse {

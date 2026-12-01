@@ -285,6 +285,16 @@ pub fn spawn_session_monitor(
         let mut cmd_marker: Option<Instant> = None;
         let mut cmd_seen_running = false;
         let mut cmd_idle_since: Option<Instant> = None;
+        let mut diag_last = Instant::now();
+        let mut diag_count = 0u32;
+
+        tracing::info!(
+            target: "rustic::agent::terminal",
+            session_id,
+            is_agent,
+            pid = ?pid,
+            "monitor: started"
+        );
 
         loop {
             // (1) Shell-exit detection — the reliable, cross-platform signal.
@@ -404,6 +414,21 @@ pub fn spawn_session_monitor(
                         }
                         None => {}
                     }
+                    if is_agent && diag_count < 6 && diag_last.elapsed() >= Duration::from_secs(15)
+                    {
+                        diag_last = Instant::now();
+                        diag_count += 1;
+                        tracing::info!(
+                            target: "rustic::agent::terminal",
+                            session_id,
+                            seen_running,
+                            has_children = ?has_children,
+                            cmd_busy = ?cmd_busy,
+                            cmd_in_flight = cmd_marker.is_some(),
+                            idle_for_ms = idle_since.map(|s| s.elapsed().as_millis() as u64),
+                            "monitor: state"
+                        );
+                    }
                     match has_children {
                         Some(true) => {
                             seen_running = true;
@@ -413,6 +438,11 @@ pub fn spawn_session_monitor(
                             if is_agent && seen_running {
                                 let since = idle_since.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= IDLE_CLOSE_TIMEOUT {
+                                    tracing::info!(
+                                        target: "rustic::agent::terminal",
+                                        session_id,
+                                        "monitor: idle auto-close"
+                                    );
                                     finalize_session_exit(&app, session_id, "idle-auto-close");
                                     break;
                                 }

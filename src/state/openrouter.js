@@ -137,3 +137,25 @@ export const useOpenRouterProviders = create((set, get) => ({
     }
   },
 }));
+
+/**
+ * Context window / max output an OpenRouter model actually runs with, given the
+ * pinned sub-providers. Mirrors `clamp_to_pinned_endpoints` in the backend:
+ * smallest pinned endpoint wins, max output capped at half the window.
+ * Returns the base values unchanged when nothing is pinned or stats aren't loaded.
+ */
+export function effectiveOpenRouterLimits(ctx, maxOut, providers, allowed) {
+  if (!Array.isArray(allowed) || allowed.length === 0 || !Array.isArray(providers)) {
+    return { ctx, maxOut, clamped: false };
+  }
+  const wanted = new Set(allowed.map((s) => String(s).toLowerCase()));
+  const pinned = providers.filter((p) => wanted.has(String(p.provider_slug || '').toLowerCase()));
+  const ctxs = pinned.map((p) => p.context_length).filter((n) => n > 0);
+  if (ctxs.length === 0) return { ctx, maxOut, clamped: false };
+  const minCtx = Math.min(...ctxs);
+  const effCtx = ctx > 0 ? Math.min(ctx, minCtx) : minCtx;
+  let effOut = Math.min(maxOut > 0 ? maxOut : effCtx, Math.floor(effCtx / 2));
+  const outs = pinned.map((p) => p.max_completion_tokens).filter((n) => n > 0);
+  if (outs.length) effOut = Math.min(effOut, Math.min(...outs));
+  return { ctx: effCtx, maxOut: effOut, clamped: effCtx !== ctx || effOut !== maxOut };
+}

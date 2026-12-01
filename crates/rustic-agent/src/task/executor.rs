@@ -353,6 +353,31 @@ async fn call_mcp_tool(
     mcp_tool_defs: &[ToolDef],
     project_root: &std::path::Path,
 ) -> ToolOutput {
+    // Tracker #25: a server added mid-run (add_mcp_server) is missing from the
+    // run's captured defs, so its numeric args went out as strings. The routed
+    // server's cached schema is the authority; the captured list is a fallback.
+    let live = {
+        let (mcp, root, name) = (
+            Arc::clone(mcp),
+            project_root.to_path_buf(),
+            tool_name.to_string(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mgr = mcp.lock().unwrap_or_else(|p| p.into_inner());
+            mgr.routed_tool_def(Some(&root), &name)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let live_defs;
+    let mcp_tool_defs = match live {
+        Some(def) => {
+            live_defs = [def];
+            &live_defs[..]
+        }
+        None => mcp_tool_defs,
+    };
     let tool_input = coerce_mcp_arguments(tool_name, tool_input, mcp_tool_defs);
     if let Err(e) = validate_mcp_arguments(tool_name, &tool_input, mcp_tool_defs) {
         return ToolOutput {
@@ -927,6 +952,12 @@ impl TaskExecutor {
             inject_action_description(def);
         }
         tool_defs.extend(context.mcp_tool_defs.clone());
+        // Tracker #24: two MCP servers exposing the same name (Cloudflare and
+        // Railway both have `whoami`) made every provider reject the request
+        // ("Tool names must be unique"). Keep the first: built-ins come first,
+        // and MCP defs are sorted by server id, the same order calls route by.
+        let mut seen_names = std::collections::HashSet::new();
+        tool_defs.retain(|td| seen_names.insert(td.name.clone()));
 
         // Strip sub-agent-irrelevant tools when running as a sub-agent.
         // Pattern modelled on Claude Code's per-agent tool allowlist/denylist:
@@ -4072,6 +4103,12 @@ fn is_context_overflow_error(err: &str) -> bool {
         return false;
     }
     let e = err.to_lowercase();
+    // OpenRouter's "No endpoints found … Filter by Context Length" is a routing
+    // failure (pinned providers too small for prompt + max_tokens); condensing
+    // a small prompt can't fix it and just loops.
+    if e.contains("no endpoints found") {
+        return false;
+    }
     e.contains("prompt is too long")
         || e.contains("context_length_exceeded")
         || e.contains("maximum context length")
@@ -4812,6 +4849,7 @@ mod helper_tests {
             "401 invalid api key",
             "model not found",
             "connection reset by peer",
+            "OpenAI API error 404 Not Found: {\"error\":{\"message\":\"No endpoints found for qwen/qwen3.8-27b. Every candidate endpoint was removed during routing: Filter by Context Length removed cerebras/fp16\"}}",
         ] {
             assert!(!is_context_overflow_error(msg), "should NOT match: {}", msg);
         }

@@ -16,6 +16,7 @@ use std::fmt;
 
 mod content;
 mod doc;
+mod dup;
 mod edit;
 mod embed;
 mod font;
@@ -24,19 +25,22 @@ mod image;
 mod interp;
 mod layout;
 mod model;
+mod resize;
 mod std14;
 mod text;
 mod util;
 
 pub use doc::{DocInfo, Document};
+pub use dup::Duplicated;
 pub use edit::Placement;
 pub use geom::{Matrix, Rect};
 pub use image::ImageData;
 pub use interp::Limits;
 pub use layout::{Align, PageLayout, TextBlock, TextLine};
 pub use model::{
-    GlyphBox, ImageInfo, ObjId, ObjectKind, PageObject, PageObjects, PageText, TextRun,
+    GlyphBox, ImageInfo, ObjId, ObjectKind, PageObject, PageObjects, PageText, PathInfo, TextRun,
 };
+pub use resize::{BoxAnchor, ResizeMode, ResizeOptions, Resized, TextScope};
 pub use text::{Overflow, TextEdit, TextOptions};
 
 /// Errors returned by the engine. Malformed input must surface here, never as a panic.
@@ -188,6 +192,9 @@ mod tests {
         let page = doc.page_objects(1).unwrap();
         assert_eq!(page.text, PageText::Outlined);
         assert!(!page.text.is_editable());
-        assert!(page.objects.is_empty());
+        // The outlines themselves are objects now: vector paths, and nothing else.
+        assert!(!page.objects.is_empty());
+        assert!(page.objects.iter().all(|o| o.as_path().is_some()));
+        assert!(page.to_json().contains("\"kind\":\"path\""));
     }
 }

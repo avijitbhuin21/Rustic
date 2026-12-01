@@ -130,8 +130,13 @@ pub async fn fetch_openrouter_model_specs(
             .collect();
         // Cap context_window at 2M to prevent absurdly large values from meta-models.
         // Most models have 128K-1M context; 2M is a reasonable upper bound.
-        let context_window = m["context_length"]
+        // Top-level `context_length` is the LARGEST window across all endpoints
+        // (e.g. one 1M host among many 262K ones); `top_provider` is the
+        // typical endpoint, which is what an unpinned request will usually get.
+        let context_window = m["top_provider"]["context_length"]
             .as_u64()
+            .filter(|v| *v > 0)
+            .or_else(|| m["context_length"].as_u64())
             .map(|v| std::cmp::min(v, 2_000_000))
             .unwrap_or(0) as u32;
         // `top_provider.max_completion_tokens` can be null. Fall back to a
@@ -345,9 +350,203 @@ pub async fn fetch_openrouter_providers(
             .then_with(|| a.provider_name.cmp(&b.provider_name))
     });
 
+    if let Ok(mut limits) = endpoint_limits().write() {
+        limits.insert(
+            model_id.clone(),
+            providers
+                .iter()
+                .map(|p| EndpointLimit {
+                    slug: p.provider_slug.to_lowercase(),
+                    context_length: p.context_length,
+                    max_completion_tokens: p.max_completion_tokens,
+                })
+                .collect(),
+        );
+    }
+
     {
         let mut cache = or_provider_cache().lock().await;
         cache.insert(model_id, (providers.clone(), std::time::Instant::now()));
     }
     Ok(providers)
+}
+
+/// Context window and max output of one OpenRouter endpoint.
+#[derive(Clone)]
+struct EndpointLimit {
+    slug: String,
+    context_length: u32,
+    max_completion_tokens: Option<u32>,
+}
+
+// Per-model endpoint limits, kept without a TTL: they change rarely and the
+// send path reads them synchronously under the agent lock.
+static OR_ENDPOINT_LIMITS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, Vec<EndpointLimit>>>,
+> = std::sync::OnceLock::new();
+
+fn endpoint_limits(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, Vec<EndpointLimit>>> {
+    OR_ENDPOINT_LIMITS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn has_pinned(allowed: Option<&[String]>) -> bool {
+    allowed.is_some_and(|a| !a.is_empty())
+}
+
+/// Context window and max output for an OpenRouter model from OpenRouter's own catalogue.
+///
+/// OpenRouter models have no user-editable limits in the UI, so any stored
+/// per-model value is ignored in favour of this. `None` until the catalogue
+/// has been fetched (callers then fall back to their usual resolution).
+pub fn openrouter_base_limits(model_id: &str) -> Option<(u32, u32)> {
+    let spec = openrouter_cost(model_id)?;
+    (spec.context_window > 0).then_some((spec.context_window, spec.max_output_tokens))
+}
+
+/// Fetches endpoint limits for a model with pinned sub-providers when they aren't cached yet.
+pub async fn prewarm_endpoint_limits(model_id: &str, allowed: Option<&[String]>) {
+    if openrouter_cost(model_id).is_none() {
+        let fetch = fetch_openrouter_model_specs(None);
+        if tokio::time::timeout(std::time::Duration::from_secs(8), fetch)
+            .await
+            .is_err()
+        {
+            tracing::warn!(model = model_id, "openrouter catalogue fetch timed out");
+        }
+    }
+    if !has_pinned(allowed) {
+        return;
+    }
+    let cached = endpoint_limits()
+        .read()
+        .map(|m| m.contains_key(model_id))
+        .unwrap_or(false);
+    if cached {
+        return;
+    }
+    let fetch = fetch_openrouter_providers(model_id.to_string(), None);
+    match tokio::time::timeout(std::time::Duration::from_secs(6), fetch).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(model = model_id, %e, "openrouter endpoint limits fetch failed")
+        }
+        Err(_) => tracing::warn!(
+            model = model_id,
+            "openrouter endpoint limits fetch timed out"
+        ),
+    }
+}
+
+/// Clamps context window and max output to the tightest of the user's pinned OpenRouter providers.
+///
+/// A strict allow-list (`allow_fallbacks: false`) makes OpenRouter drop every
+/// endpoint whose window can't hold prompt + `max_tokens`, then 404 with
+/// "No endpoints found" — so the request must fit the smallest pinned host.
+pub fn clamp_to_pinned_endpoints(
+    model_id: &str,
+    allowed: Option<&[String]>,
+    context_window: u32,
+    max_tokens: u32,
+) -> (u32, u32) {
+    let Some(allowed) = allowed.filter(|a| !a.is_empty()) else {
+        return (context_window, max_tokens);
+    };
+    let Ok(map) = endpoint_limits().read() else {
+        return (context_window, max_tokens);
+    };
+    let Some(eps) = map.get(model_id) else {
+        return (context_window, max_tokens);
+    };
+    let wanted: Vec<String> = allowed.iter().map(|s| s.to_lowercase()).collect();
+    let pinned: Vec<&EndpointLimit> = eps.iter().filter(|e| wanted.contains(&e.slug)).collect();
+    let Some(min_ctx) = pinned
+        .iter()
+        .map(|e| e.context_length)
+        .filter(|c| *c > 0)
+        .min()
+    else {
+        return (context_window, max_tokens);
+    };
+    let ctx = if context_window > 0 {
+        context_window.min(min_ctx)
+    } else {
+        min_ctx
+    };
+    let mut out = max_tokens.min(ctx / 2);
+    if let Some(min_out) = pinned
+        .iter()
+        .filter_map(|e| e.max_completion_tokens)
+        .filter(|n| *n > 0)
+        .min()
+    {
+        out = out.min(min_out);
+    }
+    if (ctx, out) != (context_window, max_tokens) {
+        tracing::info!(
+            model = model_id,
+            providers = ?allowed,
+            context_window = ctx,
+            max_tokens = out,
+            "[context_window] clamped to pinned OpenRouter endpoints"
+        );
+    }
+    (ctx, out)
+}
+
+#[cfg(test)]
+mod endpoint_clamp_tests {
+    use super::*;
+
+    fn seed(model: &str) {
+        endpoint_limits().write().unwrap().insert(
+            model.to_string(),
+            vec![
+                EndpointLimit {
+                    slug: "cerebras".into(),
+                    context_length: 65_536,
+                    max_completion_tokens: Some(32_768),
+                },
+                EndpointLimit {
+                    slug: "deepinfra".into(),
+                    context_length: 262_144,
+                    max_completion_tokens: Some(235_929),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn pinned_small_endpoint_clamps_window_and_output() {
+        seed("test/clamp-a");
+        let pinned = vec!["cerebras".to_string()];
+        assert_eq!(
+            clamp_to_pinned_endpoints("test/clamp-a", Some(&pinned), 1_024_000, 131_072),
+            (65_536, 32_768)
+        );
+    }
+
+    #[test]
+    fn unpinned_or_uncached_is_untouched() {
+        seed("test/clamp-b");
+        assert_eq!(
+            clamp_to_pinned_endpoints("test/clamp-b", None, 262_144, 131_072),
+            (262_144, 131_072)
+        );
+        let pinned = vec!["cerebras".to_string()];
+        assert_eq!(
+            clamp_to_pinned_endpoints("test/uncached", Some(&pinned), 262_144, 131_072),
+            (262_144, 131_072)
+        );
+    }
+
+    #[test]
+    fn pinned_large_endpoint_keeps_output_within_half_window() {
+        seed("test/clamp-c");
+        let pinned = vec!["deepinfra".to_string()];
+        assert_eq!(
+            clamp_to_pinned_endpoints("test/clamp-c", Some(&pinned), 1_024_000, 131_072),
+            (262_144, 131_072)
+        );
+    }
 }

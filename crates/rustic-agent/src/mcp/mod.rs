@@ -1565,6 +1565,17 @@ impl McpManager {
         Ok(tools)
     }
 
+    /// The schema of `name` as advertised by the server a call to it is routed
+    /// to. Covers servers connected after the run captured its tool list.
+    pub fn routed_tool_def(&self, root: Option<&Path>, name: &str) -> Option<ToolDef> {
+        let id = self.server_id_for_tool(root, name)?;
+        self.tool_cache
+            .get(&id)?
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+    }
+
     /// Resolve the server (config) id whose cached tool list advertises
     /// `name`. Sorted iteration keeps resolution deterministic when two
     /// servers advertise the same tool name. With a loaded project `root`,
@@ -2121,6 +2132,25 @@ mod turn_tools_tests {
   esac
 done
 "#;
+
+    #[test]
+    fn routed_tool_def_returns_the_schema_of_the_server_the_call_goes_to() {
+        let def = |server: &str| ToolDef {
+            name: "take_snapshot".into(),
+            description: server.into(),
+            parameters: json!({"type": "object", "properties": {"pageId": {"type": "number"}}}),
+        };
+        let mut mgr = McpManager::new();
+        mgr.tool_cache.insert("b-server".into(), vec![def("b")]);
+        mgr.tool_cache.insert("a-server".into(), vec![def("a")]);
+        let got = mgr.routed_tool_def(None, "take_snapshot").unwrap();
+        assert_eq!(
+            got.description, "a",
+            "same server as server_id_for_tool routes to"
+        );
+        assert_eq!(got.parameters["properties"]["pageId"]["type"], "number");
+        assert!(mgr.routed_tool_def(None, "missing").is_none());
+    }
 
     /// Scratch project whose pool has the fake server; returns (base, root, tool-name file, manager).
     #[cfg(unix)]

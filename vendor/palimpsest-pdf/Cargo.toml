@@ -1,5 +1,5 @@
-# Vendored from the sibling project Palimpsest (tag v0.1.4, commit
-# dd0dec817e453dbab44537424f6652e50870d65a). Kept as an in-repo path dependency for the same reason as
+# Vendored from the sibling project Palimpsest (tag v0.3.0, commit
+# 0a2bffd05770547209041c0268829b412f800581). Kept as an in-repo path dependency for the same reason as
 # vendor/lattice-merge: cargo cannot fetch an external git repo in the hermetic
 # build environments (CI runners, the cargo-deny action, the Railway Docker
 # build). Workspace-inherited fields have been made explicit so it builds
@@ -7,7 +7,7 @@
 # from the upstream tag and bump the version below.
 [package]
 name = "palimpsest-pdf"
-version = "0.1.4"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"

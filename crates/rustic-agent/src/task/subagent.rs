@@ -43,6 +43,16 @@ fn extract_write_paths(tool_name: &str, input: &serde_json::Value) -> Vec<String
             push_str(&mut out, input.get("path"));
             push_str(&mut out, input.get("new_path"));
         }
+        "pdf_edit" => {
+            match input
+                .get("save_as")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(_) => push_str(&mut out, input.get("save_as")),
+                None => push_str(&mut out, input.get("path")),
+            }
+        }
         _ => {}
     }
     out

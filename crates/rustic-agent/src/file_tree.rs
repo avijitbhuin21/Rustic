@@ -89,6 +89,7 @@ pub fn tool_mutates_file_tree(tool_name: &str) -> bool {
             | "run_command"
             | "spawn_subagent"
             | "edit_notebook"
+            | "pdf_edit"
             | "image_create"
             | "video_create"
             | "animate"

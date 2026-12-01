@@ -391,7 +391,9 @@ function PdfPageCanvas({
     const onDocClick = (e) => {
       const ta = overlayRef.current?.querySelector(`[data-text-id="${editingTextId}"] textarea`);
       if (ta && !ta.contains(e.target)) {
-        setEditingTextId(null);
+        // Blur rather than just closing: onBlur is what commits the text and
+        // drops an empty box. Unmounting the textarea never fires it.
+        ta.blur();
       }
     };
     document.addEventListener('mousedown', onDocClick, true);
@@ -451,7 +453,9 @@ function PdfPageCanvas({
         onMouseUp={onOverlayMouseUp}
         onMouseLeave={onOverlayMouseUp}
         className={cn(
-          'absolute inset-0',
+          // z-[2]: the pdf.js text layer is z-index 1 over the whole page and
+          // would otherwise swallow every click meant for these tools.
+          'absolute inset-0 z-[2]',
           overlayActive ? 'cursor-crosshair' : 'pointer-events-none',
           tool === 'text' && overlayActive && 'cursor-text',
         )}
@@ -524,6 +528,9 @@ function PdfPageCanvas({
               onMouseDown={(e) => {
                 if (!editMode) return;
                 e.stopPropagation();
+                // The textarea mounts and autofocuses during this mousedown;
+                // the default action would move focus straight back off it.
+                e.preventDefault();
                 if (e.altKey) {
                   // Alt-click deletes
                   const next = {
@@ -549,7 +556,9 @@ function PdfPageCanvas({
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
-                      setEditingTextId(null);
+                      // Revert, then let onBlur drop the box if it was new.
+                      e.currentTarget.value = t.text;
+                      e.currentTarget.blur();
                       e.preventDefault();
                     } else if (e.key === 'Enter' && !e.shiftKey) {
                       // Commit on Enter; Shift+Enter inserts a newline.
@@ -1001,13 +1010,23 @@ export default function PdfPreview({ tab }) {
         if (!edit) continue;
         const page = pages[i];
 
+        // Overlay coords are screen points at scale 1 with y flipped (see
+        // screenToPdf). pdf.js's viewport knows the page's crop-box origin and
+        // /Rotate, so it maps them into the user space pdf-lib draws in.
+        const hasMarks = edit.highlights.length > 0 || edit.texts.some((t) => t.text);
+        const vp = hasMarks ? (await doc.getPage(pageNumber)).getViewport({ scale: 1 }) : null;
+        const toUser = (x, yUp) => vp.convertToPdfPoint(x, vp.height - yUp);
+        const turn = vp ? ((vp.rotation % 360) + 360) % 360 : 0;
+
         for (const h of edit.highlights) {
           const { r, g, b } = hexToRgb01(h.color);
+          const [ax, ay] = toUser(h.xPdf, h.yBottomPdf);
+          const [bx, by] = toUser(h.xPdf + h.widthPdf, h.yBottomPdf + h.heightPdf);
           page.drawRectangle({
-            x: h.xPdf,
-            y: h.yBottomPdf,
-            width: h.widthPdf,
-            height: h.heightPdf,
+            x: Math.min(ax, bx),
+            y: Math.min(ay, by),
+            width: Math.abs(bx - ax),
+            height: Math.abs(by - ay),
             color: rgb(r, g, b),
             opacity: h.opacity ?? 0.4,
           });
@@ -1020,15 +1039,17 @@ export default function PdfPreview({ tab }) {
           // bottom edge of the visual element; nudging up by ~20% of the
           // font size lands the baseline inside the element where the user
           // saw the text on screen.
-          const baselineY = t.yBottomPdf + t.fontSize * 0.2;
+          const [x, y] = toUser(t.xPdf, t.yBottomPdf + t.fontSize * 0.2);
           page.drawText(t.text, {
-            x: t.xPdf,
-            y: baselineY,
+            x,
+            y,
             size: t.fontSize,
             font: helvetica,
             color: rgb(r, g, b),
             maxWidth: t.widthPdf,
             lineHeight: t.fontSize * 1.2,
+            // Upright on screen for pages shown rotated by /Rotate.
+            rotate: degrees(turn),
           });
         }
 
@@ -1142,7 +1163,7 @@ export default function PdfPreview({ tab }) {
               <Button
                 size="icon-xs"
                 variant={tool === 'objects' ? 'default' : 'ghost'}
-                title="Edit page content: drag to move, Delete to remove, double-click text to retype"
+                title="Edit page content: drag to move, Delete to remove, double-click text to retype, ⌘/Ctrl+C then ⌘/Ctrl+V to copy"
                 aria-label="Edit page content"
                 onClick={() => setTool('objects')}
               >

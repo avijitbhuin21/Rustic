@@ -11,11 +11,12 @@ use lopdf::Document as Pdf;
 
 use crate::content::{put_hex, put_name, put_num, put_nums, K};
 use crate::doc::{Document, PageState};
-use crate::edit::{Fate, Splice};
+use crate::edit::{core_quad, group_end, put_lift_head, quad_bound, settle, Rewrite};
 use crate::embed::Fallback;
-use crate::interp::{RawKind, RawText, StreamKey};
+use crate::geom::Matrix;
+use crate::interp::{Raw, RawKind, RawText, StreamKey};
 use crate::layout::{join, Align, Join, Layout, LineGeom, RunGeom, GAP};
-use crate::model::ObjId;
+use crate::model::{ObjId, PageObject};
 use crate::{Error, Result};
 
 /// What to do when replaced text needs more lines than the block had.
@@ -73,8 +74,13 @@ pub struct TextEdit {
     /// The block grew into the space of other text.
     pub overlaps: bool,
     /// Part of the new text falls outside a clipping path around the original text
-    /// (a table cell, for example) and is hidden.
+    /// that it could not be taken out of (a crop, a form's bounding box, a clip that
+    /// already cut the text), and is hidden.
     pub clipped: bool,
+    /// The new text outgrew a clipping path around the original text (a table cell,
+    /// for example) and was taken out of that clip group so that all of it shows. It
+    /// is now painted after the rest of the group.
+    pub clip_expanded: bool,
     /// The new text contains characters from a script that needs shaping or
     /// right-to-left layout, which was not applied.
     pub needs_shaping: bool,
@@ -100,8 +106,8 @@ impl TextEdit {
         ));
         crate::model::json_num(&mut out, self.scale);
         out.push_str(&format!(
-            ",\"overlaps\":{},\"clipped\":{},\"needs_shaping\":{}}}",
-            self.overlaps, self.clipped, self.needs_shaping
+            ",\"overlaps\":{},\"clipped\":{},\"clip_expanded\":{},\"needs_shaping\":{}}}",
+            self.overlaps, self.clipped, self.clip_expanded, self.needs_shaping
         ));
         out
     }
@@ -186,6 +192,48 @@ struct RunPlan {
     reserve: Option<(f64, f64)>,
     font_name: Arc<[u8]>,
     puts: Vec<Put>,
+    /// Set when the run leaves its clip group: the stream offset it is painted at
+    /// instead, and the operations that open its new group.
+    lift: Option<(u32, Vec<u8>)>,
+}
+
+/// The box a block is re-wrapped into, in page space: its size, and which point of
+/// the block's box stays where it is, as fractions from the left and from the bottom.
+pub(crate) struct Area {
+    pub w: f64,
+    pub h: f64,
+    pub fx: f64,
+    pub fy: f64,
+}
+
+/// What a clip around a run does to glyphs that now reach `points`, in default user space.
+enum ClipFate {
+    Inside,
+    Hidden,
+    /// Leave the group opened by this `q`: its operation index and the CTM outside it.
+    Exit((u32, Matrix)),
+}
+
+/// Decides whether a run whose glyphs moved must leave a clip group to stay visible.
+fn clip_fate(item: &Raw, object: &PageObject, to_user: &Matrix, points: &[(f64, f64)]) -> ClipFate {
+    let core = quad_bound(&core_quad(item, object), to_user);
+    let mut exit = None;
+    let mut node = item.clip.as_deref();
+    while let Some(n) = node {
+        let r = &n.rect;
+        let outside = |(x, y): &(f64, f64)| {
+            *x < r.x0 - 0.5 || *x > r.x1 + 0.5 || *y < r.y0 - 0.5 || *y > r.y1 + 0.5
+        };
+        if points.iter().any(outside) {
+            // A clip that cannot be left, or that already cut the run, keeps it.
+            if n.group.is_none() || !r.contains(&core, 0.5) {
+                return ClipFate::Hidden;
+            }
+            exit = n.group;
+        }
+        node = n.parent.as_deref();
+    }
+    exit.map_or(ClipFate::Inside, ClipFate::Exit)
 }
 
 struct Plan {
@@ -210,7 +258,7 @@ fn run_at<'a>(
     let geom = layout.lines.get(at.0 as usize)?.runs.get(at.1 as usize)?;
     match &state.interp.items.get(geom.index as usize)?.kind {
         RawKind::Text(run) => Some((geom, run)),
-        RawKind::Image(_) => None,
+        RawKind::Image(_) | RawKind::Path(_) => None,
     }
 }
 
@@ -920,6 +968,8 @@ impl Flow<'_> {
         let justified = f.align == Align::Justified;
         let to_user = state.to_page.invert();
         let mut puts: HashMap<(u32, u32), Vec<Put>> = HashMap::new();
+        // Where the glyphs that moved now stand, in default user space, by run.
+        let mut reach: HashMap<(u32, u32), Vec<(f64, f64)>> = HashMap::new();
         let mut same = vec![false; scope.len()];
         // `(baseline, start, end)` of lines that reach into space the block did not occupy.
         let mut spill: Vec<(f64, f64, f64)> = Vec::new();
@@ -1017,22 +1067,12 @@ impl Flow<'_> {
                 };
                 let x = (t - geom.t - dy * geom.vu) / geom.s;
                 let moved = !u.kept || dy != 0.0 || (t - u.t0).abs() > 0.01;
-                let clip = state
-                    .interp
-                    .items
-                    .get(geom.index as usize)
-                    .and_then(|i| i.clip.as_ref());
-                if let (true, Some(clip), Some(to_user)) = (moved, clip, to_user) {
+                if let (true, Some(to_user)) = (moved, to_user) {
                     let n = geom.n + shift;
                     for end in [*t, t + u.natural * scale] {
                         let (px, py) =
                             (from.u.0 * end - from.u.1 * n, from.u.1 * end + from.u.0 * n);
-                        let (ux, uy) = to_user.apply(px, py);
-                        let r = &clip.rect;
-                        self.edit.clipped |= ux < r.x0 - 0.5
-                            || ux > r.x1 + 0.5
-                            || uy < r.y0 - 0.5
-                            || uy > r.y1 + 0.5;
+                        reach.entry(u.run).or_default().push(to_user.apply(px, py));
                     }
                 }
                 let off = (
@@ -1079,7 +1119,34 @@ impl Flow<'_> {
                 if untouched {
                     continue;
                 }
+                let points = reach.remove(&(li as u32, slot as u32)).unwrap_or_default();
+                let fate = match (state.objects.objects.get(geom.index as usize), to_user) {
+                    (Some(object), Some(to_user)) if !list.is_empty() => {
+                        clip_fate(item, object, &to_user, &points)
+                    }
+                    _ => ClipFate::Inside,
+                };
+                let lift = match fate {
+                    ClipFate::Inside => None,
+                    ClipFate::Hidden => {
+                        self.edit.clipped = true;
+                        None
+                    }
+                    ClipFate::Exit((group, outer)) => match outer.invert() {
+                        Some(outer_inv) => {
+                            let mut head = Vec::with_capacity(160);
+                            put_lift_head(&mut head, stream, item, &item.ctm.then(&outer_inv));
+                            self.edit.clip_expanded = true;
+                            Some((group_end(stream, group), head))
+                        }
+                        None => {
+                            self.edit.clipped = true;
+                            None
+                        }
+                    },
+                };
                 plans.push(RunPlan {
+                    lift,
                     key: stream.key,
                     start: item.start,
                     end: item.end,
@@ -1119,7 +1186,9 @@ fn limit(layout: &Layout, li: usize) -> f64 {
     wall.min(edge).max(line.t1)
 }
 
-/// Works out how to replace the text of the line or block that object `index` belongs to.
+/// Works out how to replace the text of the line or block that object `index` belongs
+/// to. With `area`, the block keeps its text and is re-wrapped into that box instead.
+#[allow(clippy::too_many_arguments)]
 fn plan(
     pdf: &Pdf,
     state: &PageState,
@@ -1128,6 +1197,7 @@ fn plan(
     text: &str,
     options: &TextOptions,
     block: bool,
+    area: Option<&Area>,
 ) -> Result<Plan> {
     let layout = state.layout();
     let not_text = || Error::Unsupported("the object is not editable text".into());
@@ -1138,11 +1208,6 @@ fn plan(
         .find(|b| b.lines.contains(&li))
         .ok_or_else(not_text)?;
     let scope: Vec<usize> = if block { owner.lines.clone() } else { vec![li] };
-    let text = if block {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text.replace(['\r', '\n'], " ")
-    };
     let align = options.align.unwrap_or(if block || owner.lines.len() > 1 {
         owner.align
     } else {
@@ -1152,6 +1217,25 @@ fn plan(
         Align::Left
     } else {
         align
+    };
+    let text = if area.is_some() {
+        // The block's own text, read the way `Flow::new` reads it.
+        let mut own = String::new();
+        for (k, li) in scope.iter().enumerate() {
+            own.push_str(&layout.lines[*li].text);
+            if let Some(next) = scope.get(k + 1) {
+                match join(&layout.lines[*li], &layout.lines[*next], align) {
+                    Join::Space => own.push(' '),
+                    Join::Break => own.push('\n'),
+                    Join::Nothing => {}
+                }
+            }
+        }
+        own
+    } else if block {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.replace(['\r', '\n'], " ")
     };
     let mut flow = Flow::new(pdf, state, layout, fallbacks, &scope, align, &text)?;
     if flow.edit.needs_shaping && !options.allow_unshaped {
@@ -1181,7 +1265,7 @@ fn plan(
     } else {
         0.0
     };
-    let frame = Frame {
+    let mut frame = Frame {
         align,
         right: if owner.lines.len() > 1 {
             owner.t1
@@ -1198,6 +1282,52 @@ fn plan(
         t1,
         n,
     };
+    if let Some(area) = area {
+        // Which page axis the baseline runs along decides which side of the new box
+        // is the text's width and which of its edges the fixed point holds.
+        let u = layout.lines[scope[0]].u;
+        let (along, ft, fnn) = if u.0.abs() >= u.1.abs() {
+            let flip = |f: f64| if u.0 > 0.0 { f } else { 1.0 - f };
+            (area.w, flip(area.fx), flip(area.fy))
+        } else if u.1 > 0.0 {
+            (area.h, area.fy, 1.0 - area.fx)
+        } else {
+            (area.h, 1.0 - area.fy, area.fx)
+        };
+        if !along.is_finite() || along < 1.0 {
+            return Err(Error::Unsupported(
+                "the text area is too narrow to hold text".into(),
+            ));
+        }
+        let fold =
+            |v: &[f64], pick: fn(f64, f64) -> f64, start: f64| v.iter().copied().fold(start, pick);
+        let (tmin, tmax) = (
+            fold(&frame.t0, f64::min, f64::MAX),
+            fold(&frame.t1, f64::max, f64::MIN),
+        );
+        let left = tmin + ft * ((tmax - tmin) - along);
+        // A first-line or hanging indent is kept, as far as the new width allows.
+        frame.t0 = if matches!(align, Align::Left | Align::Justified) {
+            let indent = frame.t0.iter().take(2);
+            indent.map(|t| left + (t - tmin).min(along / 2.0)).collect()
+        } else {
+            vec![left]
+        };
+        frame.t1 = vec![left + along];
+        frame.right = left + along;
+        let lines = flow.wrap(&frame, 1.0, 0, false);
+        let (top, bottom) = (frame.n[0], frame.n[frame.n.len() - 1]);
+        let span = lines.len().saturating_sub(1) as f64 * frame.leading;
+        frame.n = vec![top - (1.0 - fnn) * ((top - bottom) - span)];
+        let runs = flow.place(&frame, &lines, 1.0, &scope)?;
+        flow.edit.lines_after = lines.len();
+        return Ok(Plan {
+            runs,
+            scale: 1.0,
+            embed: flow.embed,
+            edit: flow.edit,
+        });
+    }
     let justified = align == Align::Justified;
     let min_scale = options.min_scale.clamp(0.1, 1.0);
     let mut scale = 1.0;
@@ -1256,24 +1386,44 @@ fn put_shift(out: &mut Vec<u8>, distance: f64, unit: f64) {
     }
 }
 
+/// Writes the line move and spacing that `'` and `"` perform before showing.
+fn put_prefix(out: &mut Vec<u8>, run: &RunPlan) {
+    match run.show {
+        K::Quote => out.extend_from_slice(b"T* "),
+        K::DQuote => {
+            put_nums(out, &[run.tw]);
+            out.extend_from_slice(b"Tw ");
+            put_nums(out, &[run.tc]);
+            out.extend_from_slice(b"Tc T* ");
+        }
+        _ => {}
+    }
+}
+
+/// Writes what stays where a run was when it is painted elsewhere.
+fn put_left(run: &RunPlan) -> Vec<u8> {
+    let mut out = vec![b' '];
+    put_prefix(&mut out, run);
+    if run.followed {
+        put_shift(&mut out, run.advance, run.size * run.th);
+    }
+    out
+}
+
 /// Writes the operations that replace a run's show operation. Returns the bytes and
 /// the offset of the first show among them, or `None` when the run paints nothing.
+/// A `lifted` run is written for a text object of its own, where the text matrix is
+/// already the one its first glyph was painted with.
 fn emit(
     run: &RunPlan,
     scale: f64,
     fonts: &HashMap<u32, Vec<u8>>,
     gids: &[u16],
+    lifted: bool,
 ) -> (Vec<u8>, Option<usize>) {
     let mut out = vec![b' '];
-    match run.show {
-        K::Quote => out.extend_from_slice(b"T* "),
-        K::DQuote => {
-            put_nums(&mut out, &[run.tw]);
-            out.extend_from_slice(b"Tw ");
-            put_nums(&mut out, &[run.tc]);
-            out.extend_from_slice(b"Tc T* ");
-        }
-        _ => {}
+    if !lifted {
+        put_prefix(&mut out, run);
     }
     let th = run.th * scale;
     let unit = run.size * th;
@@ -1421,6 +1571,28 @@ impl Document {
         block: bool,
     ) -> Result<TextEdit> {
         let index = self.locate(page, id)?;
+        self.typeset("replace text", page, index, text, options, block, None)
+    }
+
+    /// Re-wraps the block that the object at `index` belongs to into a new box,
+    /// keeping its text and font size.
+    pub(crate) fn reflow(&mut self, page: u32, index: usize, area: &Area) -> Result<TextEdit> {
+        let options = TextOptions::default();
+        self.typeset("resize", page, index, "", &options, true, Some(area))
+    }
+
+    /// Plans a change to a line or block and applies it as one undoable step.
+    #[allow(clippy::too_many_arguments)]
+    fn typeset(
+        &mut self,
+        label: &'static str,
+        page: u32,
+        index: usize,
+        text: &str,
+        options: &TextOptions,
+        block: bool,
+        area: Option<&Area>,
+    ) -> Result<TextEdit> {
         self.state(page)?;
         let state = self.cache.get(&page).ok_or(Error::NoSuchPage(page))?;
         let plan = plan(
@@ -1431,11 +1603,12 @@ impl Document {
             text,
             options,
             block,
+            area,
         )?;
         if plan.runs.is_empty() {
             return Ok(plan.edit);
         }
-        let mut step = self.begin("replace text", page);
+        let mut step = self.begin(label, page);
         let outcome = (|| {
             let key = plan.runs[0].key;
             let mut gids = Vec::with_capacity(plan.embed.len());
@@ -1452,16 +1625,36 @@ impl Document {
                 let font = self.embed_fallback(&mut step, *fi as usize)?;
                 *name = self.add_resource(&mut step, page, key, b"Font", "PlF", font)?;
             }
-            let splices = plan.runs.iter().map(|run| {
-                let (bytes, first) = emit(run, plan.scale, &fonts, &gids);
-                Splice {
-                    start: run.start,
-                    end: run.end,
-                    bytes,
-                    fate: first.map_or(Fate::Remove, |at| Fate::Keep(at as u32)),
+            let rewrites = plan.runs.iter().map(|run| {
+                let (start, end) = (run.start, run.end);
+                match &run.lift {
+                    Some((at, head)) => {
+                        let (body, first) = emit(run, plan.scale, &fonts, &gids, true);
+                        let mut bytes = head.clone();
+                        let base = bytes.len();
+                        bytes.extend_from_slice(&body);
+                        bytes.extend_from_slice(b" ET Q ");
+                        Rewrite::Lifted {
+                            start,
+                            end,
+                            left: put_left(run),
+                            at: *at,
+                            bytes,
+                            offset: first.map(|f| (base + f) as u32),
+                        }
+                    }
+                    None => {
+                        let (bytes, first) = emit(run, plan.scale, &fonts, &gids, false);
+                        Rewrite::Here {
+                            start,
+                            end,
+                            bytes,
+                            offset: first.map(|f| f as u32),
+                        }
+                    }
                 }
             });
-            self.splice(&mut step, page, key, splices.collect())
+            self.splice(&mut step, page, key, settle(rewrites.collect()))
         })();
         match outcome {
             Ok(()) => {
@@ -1591,7 +1784,7 @@ mod tests {
         assert_eq!(edit.missing, ['\u{3A9}']);
         assert_eq!(
             edit.to_json(),
-            "{\"missing\":\"\u{3A9}\",\"substituted\":\"\",\"fallback_fonts\":[],\"lines_before\":1,\"lines_after\":1,\"scale\":1,\"overlaps\":false,\"clipped\":false,\"needs_shaping\":false}"
+            "{\"missing\":\"\u{3A9}\",\"substituted\":\"\",\"fallback_fonts\":[],\"lines_before\":1,\"lines_after\":1,\"scale\":1,\"overlaps\":false,\"clipped\":false,\"clip_expanded\":false,\"needs_shaping\":false}"
         );
         assert_eq!(doc.info().to_json(), "{\"pages\":1,\"version\":\"1.5\",\"was_encrypted\":false,\"signed\":false,\"tagged\":false}");
         let after = runs(&mut doc);

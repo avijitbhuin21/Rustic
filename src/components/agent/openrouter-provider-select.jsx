@@ -13,7 +13,10 @@ import { cn } from '@/lib/utils';
 import {
   useOpenRouterProviders,
   useOpenRouterAllowlist,
+  useOpenRouterSpecs,
+  effectiveOpenRouterLimits,
 } from '@/state/openrouter';
+import { useCustomModels } from '@/state/custom-models';
 
 function fmtPrice(perM) {
   if (perM == null || !Number.isFinite(perM)) return '—';
@@ -189,6 +192,15 @@ export function OpenRouterProviderSelect({ modelId }) {
     ? selected.map((p) => p.provider_name).join(', ')
     : 'All providers';
 
+  const customSpec = useCustomModels((s) => s.models?.[modelId]);
+  const orSpec = useOpenRouterSpecs((s) => s.byId[modelId]);
+  const effective = useMemo(() => {
+    const ctx = customSpec?.contextWindow || orSpec?.context_window || 0;
+    const maxOut = customSpec?.maxOutputTokens || orSpec?.max_output_tokens || 0;
+    const eff = effectiveOpenRouterLimits(ctx, maxOut, providers, cleanOrder);
+    return eff.ctx > 0 ? eff : null;
+  }, [customSpec, orSpec, providers, cleanOrder]);
+
   return (
     <div className="flex flex-col gap-1.5">
       {/* Trigger: shows the selected provider names (not just "OpenRouter") and
@@ -355,8 +367,22 @@ export function OpenRouterProviderSelect({ modelId }) {
           ? 'Routed to the ranked providers in order; no fallback to the others.'
           : 'All providers eligible. Select some to pin routing priority (1st, 2nd, …).'}
       </p>
+      {effective && (
+        <p className="px-1 text-[10px] leading-snug text-muted-foreground">
+          Runs with {formatTokens(effective.ctx)} context · {formatTokens(effective.maxOut)} max output
+          {restricted && selected.length > 1 ? ' (smallest pinned provider)' : ''}
+        </p>
+      )}
     </div>
   );
+}
+
+/** Compact token count: 65536 → "65.5K", 1048576 → "1.05M". */
+function formatTokens(n) {
+  if (!n) return '—';
+  if (n >= 1_000_000) return `${+(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${+(n / 1_000).toFixed(1)}K`;
+  return String(n);
 }
 
 export default OpenRouterProviderSelect;

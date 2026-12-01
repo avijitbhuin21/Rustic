@@ -142,6 +142,29 @@ function univerSnapshotToCsvText(snapshot, delimiter = ',') {
   return lines.join('\n');
 }
 
+// Widest a column may grow to when fitting; longer text wraps inside it instead.
+const FIT_MAX_COLUMN_WIDTH = 360;
+
+/** Sizes the active sheet's columns and rows so every cell's content shows in full. */
+function fitSheetToContent(univerAPI) {
+  const ws = univerAPI.getActiveWorkbook?.()?.getActiveSheet?.();
+  if (!ws) return;
+  const lastRow = ws.getLastRow();
+  const lastCol = ws.getLastColumn();
+  if (lastRow < 0 || lastCol < 0) {
+    toast.message('This sheet is empty');
+    return;
+  }
+  ws.autoResizeColumns(0, lastCol + 1);
+  for (let c = 0; c <= lastCol; c++) {
+    if (ws.getColumnWidth(c) > FIT_MAX_COLUMN_WIDTH) ws.setColumnWidth(c, FIT_MAX_COLUMN_WIDTH);
+  }
+  // Columns already fit their text, so wrapping only breaks capped columns and
+  // cells with typed line breaks, which otherwise render on one line.
+  ws.getRange(0, 0, lastRow + 1, lastCol + 1).setWrap(true);
+  ws.autoResizeRows(0, lastRow + 1);
+}
+
 export default function XlsxPreview({ tab }) {
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -234,6 +257,25 @@ export default function XlsxPreview({ tab }) {
         univerAPIRef.current = univerAPI;
 
         univerAPI.createWorkbook(snapshot);
+
+        univerAPI
+          .createMenu({
+            id: 'rustic.fit-to-content',
+            icon: 'AutoWidthDoubleIcon',
+            title: 'Fit to content',
+            tooltip: 'Fit to content: size columns and rows so every cell shows in full (long text wraps)',
+            // The history group (undo/redo/paint format) never collapses into
+            // the overflow menu, unlike `ribbon.start.others` in a narrow pane.
+            order: 100,
+            action: () => {
+              try {
+                fitSheetToContent(univerAPI);
+              } catch (e) {
+                toast.error(`Fit to content failed: ${e?.message || e}`);
+              }
+            },
+          })
+          .appendTo('ribbon.start.history');
 
         // Wire change tracking. SheetValueChanged fires on every cell
         // edit, paste, fill, sort — anything that touches values. We

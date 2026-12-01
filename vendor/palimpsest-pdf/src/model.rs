@@ -83,13 +83,21 @@ pub struct ImageInfo {
     pub inline: bool,
 }
 
+/// A vector path painted on the page: a rule, a box, a chart mark, an outlined letter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathInfo {
+    pub fill: bool,
+    pub stroke: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObjectKind {
     Text(TextRun),
     Image(ImageInfo),
+    Path(PathInfo),
 }
 
-/// A text run or image on a page.
+/// A text run, image or vector path on a page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageObject {
     pub id: ObjId,
@@ -110,7 +118,7 @@ impl PageObject {
     pub fn as_text(&self) -> Option<&TextRun> {
         match &self.kind {
             ObjectKind::Text(t) => Some(t),
-            ObjectKind::Image(_) => None,
+            _ => None,
         }
     }
 
@@ -118,7 +126,15 @@ impl PageObject {
     pub fn as_image(&self) -> Option<&ImageInfo> {
         match &self.kind {
             ObjectKind::Image(i) => Some(i),
-            ObjectKind::Text(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The vector path, when this object is one.
+    pub fn as_path(&self) -> Option<&PathInfo> {
+        match &self.kind {
+            ObjectKind::Path(p) => Some(p),
+            _ => None,
         }
     }
 }
@@ -246,6 +262,12 @@ impl PageObject {
                 out.push_str(&format!(
                     ",\"kind\":\"image\",\"pixel_width\":{},\"pixel_height\":{},\"inline\":{}",
                     im.pixel_width, im.pixel_height, im.inline
+                ));
+            }
+            ObjectKind::Path(p) => {
+                out.push_str(&format!(
+                    ",\"kind\":\"path\",\"fill\":{},\"stroke\":{}",
+                    p.fill, p.stroke
                 ));
             }
         }

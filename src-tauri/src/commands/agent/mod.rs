@@ -427,14 +427,21 @@ pub async fn send_message(
     // We take a brief read-only agent lock to snapshot the bits we need
     // (project_id, permissions), look up `project_root` via the workspace lock,
     // then release both before doing the heavy work.
-    let task_project_id = {
+    let (task_project_id, or_prewarm) = {
         let agent = state.agent.lock_safe();
         let task = agent
             .tasks
             .get(&task_id)
             .ok_or_else(|| format!("Task not found: {}", task_id))?;
-        task.info.project_id.clone()
+        let or_prewarm = (task.info.provider_type == "OpenRouter").then(|| {
+            let allowed = agent.ai_config.allowed_providers_for(&task.info.model);
+            (task.info.model.clone(), allowed)
+        });
+        (task.info.project_id.clone(), or_prewarm)
     };
+    if let Some((model, allowed)) = or_prewarm {
+        rustic_app::host_ops::openrouter::prewarm_endpoint_limits(&model, allowed.as_deref()).await;
+    }
     let project_root_for_prep = {
         let workspace = state.workspace.lock_safe();
         workspace
@@ -1037,7 +1044,13 @@ pub async fn send_message(
             None
         };
 
-        let model_caps = agent.ai_config.capabilities_for(&task_model);
+        let mut model_caps = agent.ai_config.capabilities_for(&task_model);
+        // OpenRouter limits can't be edited in the UI, so a stored per-model
+        // value is never a deliberate choice — the live catalogue wins.
+        if or_spec.as_ref().is_some_and(|s| s.context_window > 0) {
+            model_caps.context_window = 0;
+            model_caps.max_output_tokens = 0;
+        }
 
         let custom_ctx = {
             let pe_ctx = provider_entry
@@ -1151,6 +1164,13 @@ pub async fn send_message(
         } else {
             None
         };
+        let (context_window, resolved_max_tokens) =
+            rustic_app::host_ops::openrouter::clamp_to_pinned_endpoints(
+                &task_model,
+                allowed_providers.as_deref(),
+                context_window,
+                resolved_max_tokens,
+            );
 
         let config = ProviderConfig {
             api_key: provider_entry

@@ -311,9 +311,10 @@ pub fn tool_search_def() -> ToolDef {
 }
 
 pub fn build_deferred_tools_directory(all_tool_defs: &[ToolDef]) -> String {
+    let mut seen = std::collections::HashSet::new();
     let deferred: Vec<ToolDef> = all_tool_defs
         .iter()
-        .filter(|td| !is_always_on(&td.name))
+        .filter(|td| !is_always_on(&td.name) && seen.insert(td.name.as_str()))
         .cloned()
         .collect();
     directory_section(&deferred)
@@ -455,6 +456,14 @@ mod tests {
             td("web_search", "z"),
         ];
         assert_eq!(build_deferred_tools_directory(&pool), "");
+    }
+
+    #[test]
+    fn directory_lists_a_duplicated_name_once() {
+        let pool = vec![td("whoami", "cloudflare"), td("whoami", "railway")];
+        let dir = build_deferred_tools_directory(&pool);
+        assert_eq!(dir.matches("`whoami`").count(), 1, "{dir}");
+        assert!(dir.contains("cloudflare"), "first one kept: {dir}");
     }
 
     #[test]

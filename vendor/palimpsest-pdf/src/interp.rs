@@ -88,6 +88,8 @@ pub(crate) struct RawText {
     pub advance: f64,
     pub font: Arc<Font>,
     pub font_name: Arc<[u8]>,
+    /// The font dictionary's object, when the resource refers to one.
+    pub font_id: Option<ObjectId>,
     pub size: f64,
     pub tc: f64,
     pub tw: f64,
@@ -118,6 +120,15 @@ pub(crate) struct RawImage {
     pub height: u32,
 }
 
+/// A painted path: its construction operations up to and including the paint operator.
+#[derive(Debug)]
+pub(crate) struct RawPath {
+    /// The box of its points in default user space, without the stroke width.
+    pub bbox: Rect,
+    pub fill: bool,
+    pub stroke: bool,
+}
+
 // Nearly every item on a page is a text run, so boxing the large variant would add an
 // allocation per run and save almost nothing.
 #[allow(clippy::large_enum_variant)]
@@ -125,6 +136,7 @@ pub(crate) struct RawImage {
 pub(crate) enum RawKind {
     Text(RawText),
     Image(RawImage),
+    Path(RawPath),
 }
 
 /// A state-setting operation as `(stream index, start, end)`, replayed when an object is lifted.
@@ -136,6 +148,27 @@ pub(crate) const STATE_FILL_SPACE: usize = 1;
 pub(crate) const STATE_FILL: usize = 2;
 pub(crate) const STATE_STROKE_SPACE: usize = 3;
 pub(crate) const STATE_STROKE: usize = 4;
+pub(crate) const STATE_LINE_WIDTH: usize = 5;
+pub(crate) const STATE_LINE_CAP: usize = 6;
+pub(crate) const STATE_LINE_JOIN: usize = 7;
+pub(crate) const STATE_MITER: usize = 8;
+pub(crate) const STATE_DASH: usize = 9;
+pub(crate) const STATE_SLOTS: usize = 10;
+
+/// One clipping path, kept so that it can be painted again elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ClipShape {
+    /// Path construction operations of stream `stream`, up to and including `W` or
+    /// `W*`, built under `ctm`.
+    Path {
+        stream: u32,
+        start: u32,
+        end: u32,
+        ctm: Matrix,
+    },
+    /// A form's bounding box in form space, under `ctm`.
+    Rect { rect: Rect, ctm: Matrix },
+}
 
 /// One level of clipping in effect for an object.
 #[derive(Debug)]
@@ -145,7 +178,24 @@ pub(crate) struct ClipNode {
     pub group: Option<(u32, Matrix)>,
     /// Everything painted is limited to this box, in default user space.
     pub rect: Rect,
+    /// The clipping paths whose intersection this level is.
+    pub shapes: Vec<ClipShape>,
     pub parent: Option<Arc<ClipNode>>,
+}
+
+/// The state at the end of the page's own content, where an added object is painted.
+#[derive(Debug, Clone)]
+pub(crate) struct EndState {
+    /// `q` operations left open.
+    pub depth: usize,
+    /// The stream ends inside `BT`.
+    pub in_text: bool,
+    /// Marked-content sequences left open.
+    pub marked: usize,
+    /// CTM, clip and state operations once every open `q` is closed.
+    pub ctm: Matrix,
+    pub clip: Option<Arc<ClipNode>>,
+    pub ops: [Option<StateOp>; STATE_SLOTS],
 }
 
 /// A painted object and where its operation sits.
@@ -157,9 +207,12 @@ pub(crate) struct Raw {
     pub end: u32,
     /// Maps the operation's user space to the page's default user space.
     pub ctm: Matrix,
+    /// Maps pattern space (the default space of the page or form the operation is in)
+    /// to the page's default user space.
+    pub base: Matrix,
     pub depth: u8,
     pub clip: Option<Arc<ClipNode>>,
-    pub state: [Option<StateOp>; 5],
+    pub state: [Option<StateOp>; STATE_SLOTS],
     pub kind: RawKind,
 }
 
@@ -173,14 +226,18 @@ pub(crate) struct Interp {
     pub path_ops: usize,
     /// Fonts whose encoding CMap is not built in, by name.
     pub unsupported_fonts: Vec<String>,
+    /// `None` when interpretation stopped before the end of the page's content.
+    pub end: Option<EndState>,
 }
 
 #[derive(Clone)]
 struct GState {
     ctm: Matrix,
+    base: Matrix,
     fill: Option<[f32; 3]>,
     font: Option<Arc<Font>>,
     font_name: Arc<[u8]>,
+    font_id: Option<ObjectId>,
     size: f64,
     tc: f64,
     tw: f64,
@@ -189,7 +246,7 @@ struct GState {
     rise: f64,
     render: u8,
     clip: Option<Arc<ClipNode>>,
-    ops: [Option<StateOp>; 5],
+    ops: [Option<StateOp>; STATE_SLOTS],
 }
 
 /// Reads the last `N` operands as numbers.
@@ -272,9 +329,11 @@ pub(crate) fn interpret(
     }));
     let gs = GState {
         ctm: Matrix::IDENTITY,
+        base: Matrix::IDENTITY,
         fill: Some([0.0; 3]),
         font: None,
         font_name: Arc::from(&b""[..]),
+        font_id: None,
         size: 0.0,
         tc: 0.0,
         tw: 0.0,
@@ -283,7 +342,7 @@ pub(crate) fn interpret(
         rise: 0.0,
         render: 0,
         clip: None,
-        ops: [None; 5],
+        ops: [None; STATE_SLOTS],
     };
     m.run(0, resources, gs, 0);
     m.out
@@ -323,7 +382,9 @@ impl<'a> Machine<'a> {
         // The `q` operations currently open, with the CTM in effect outside each.
         let mut frames: Vec<(u32, Matrix)> = Vec::new();
         let mut path: Option<Rect> = None;
+        let mut path_start: Option<u32> = None;
         let mut clip_pending = false;
+        let (mut in_text, mut marked) = (false, 0usize);
         for (oi, op) in lx.ops.iter().enumerate() {
             if self.budget == 0 {
                 self.out.truncated = true;
@@ -358,12 +419,20 @@ impl<'a> Machine<'a> {
                     tm = Matrix::IDENTITY;
                     tlm = Matrix::IDENTITY;
                     moved = true;
+                    in_text = true;
                 }
-                K::ET => moved = true,
+                K::ET => {
+                    moved = true;
+                    in_text = false;
+                }
                 K::Tf => {
                     if let (Some(Tok::Name(sp)), Some([size])) = (args.first(), nums::<1>(args)) {
                         let name = decode_name(src, *sp);
                         gs.font = self.font_for(res, &name);
+                        gs.font_id = res
+                            .and_then(|r| get_dict(self.pdf, r, b"Font"))
+                            .and_then(|f| f.get(&name).ok())
+                            .and_then(|o| o.as_reference().ok());
                         gs.font_name = Arc::from(name);
                         gs.size = size;
                     }
@@ -484,6 +553,7 @@ impl<'a> Machine<'a> {
                 K::Gs => gs.ops[STATE_GS] = Some(here),
                 K::MoveTo | K::LineTo | K::Curve | K::Rect => {
                     self.out.path_ops += 1;
+                    path_start.get_or_insert(op.start);
                     let mut add = |x: f64, y: f64| {
                         let (px, py) = gs.ctm.apply(x, y);
                         match &mut path {
@@ -512,34 +582,99 @@ impl<'a> Machine<'a> {
                         let same_group = |n: &Arc<ClipNode>| {
                             n.group.map(|g| g.0) == group.map(|g| g.0) && n.group.is_some()
                         };
+                        let shape = ClipShape::Path {
+                            stream: si as u32,
+                            start: path_start.unwrap_or(op.start),
+                            end: op.start,
+                            ctm: gs.ctm,
+                        };
                         let node = match gs.clip.take() {
                             Some(top)
                                 if same_group(&top) || (group.is_none() && top.group.is_none()) =>
                             {
+                                let mut shapes = top.shapes.clone();
+                                shapes.push(shape);
                                 ClipNode {
                                     group: top.group,
                                     rect: top.rect.intersect(&area),
+                                    shapes,
                                     parent: top.parent.clone(),
                                 }
                             }
                             Some(top) => ClipNode {
                                 group,
                                 rect: top.rect.intersect(&area),
+                                shapes: vec![shape],
                                 parent: Some(top),
                             },
                             None => ClipNode {
                                 group,
                                 rect: area,
+                                shapes: vec![shape],
                                 parent: None,
                             },
                         };
                         gs.clip = Some(Arc::new(node));
+                    } else if let (K::Paint, Some(bbox), Some(start)) =
+                        (op.k, path.filter(Rect::is_finite), path_start)
+                    {
+                        // A path that also sets the clip stays where it is: taking it
+                        // out would change what everything after it shows.
+                        let name = name_of(src, op.name);
+                        self.out.items.push(Raw {
+                            stream: si as u32,
+                            start,
+                            end: op.end,
+                            ctm: gs.ctm,
+                            base: gs.base,
+                            depth: depth as u8,
+                            clip: gs.clip.clone(),
+                            state: gs.ops,
+                            kind: RawKind::Path(RawPath {
+                                bbox,
+                                fill: !matches!(name, b"S" | b"s"),
+                                stroke: !matches!(name, b"f" | b"F" | b"f*"),
+                            }),
+                        });
                     }
                     clip_pending = false;
                     path = None;
+                    path_start = None;
+                }
+                K::Other => {
+                    let slot = match name_of(src, op.name) {
+                        b"w" => Some(STATE_LINE_WIDTH),
+                        b"J" => Some(STATE_LINE_CAP),
+                        b"j" => Some(STATE_LINE_JOIN),
+                        b"M" => Some(STATE_MITER),
+                        b"d" => Some(STATE_DASH),
+                        b"BMC" | b"BDC" => {
+                            marked += 1;
+                            None
+                        }
+                        b"EMC" => {
+                            marked = marked.saturating_sub(1);
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        gs.ops[slot] = Some(here);
+                    }
                 }
                 _ => {}
             }
+        }
+        if si == 0 && !lx.truncated {
+            let outer = stack.first().unwrap_or(&gs);
+            self.out.end = Some(EndState {
+                depth: stack.len() + overflow,
+                in_text,
+                marked,
+                ctm: outer.ctm,
+                clip: outer.clip.clone(),
+                ops: outer.ops,
+            });
         }
     }
 
@@ -550,6 +685,7 @@ impl<'a> Machine<'a> {
             start: op.start,
             end: op.end,
             ctm: gs.ctm,
+            base: gs.base,
             depth: depth as u8,
             clip: gs.clip.clone(),
             state: gs.ops,
@@ -664,6 +800,7 @@ impl<'a> Machine<'a> {
             advance: if x.is_finite() { x } else { 0.0 },
             font,
             font_name: gs.font_name.clone(),
+            font_id: gs.font_id,
             size: gs.size,
             tc: gs.tc,
             tw: gs.tw,
@@ -736,23 +873,34 @@ impl<'a> Machine<'a> {
                 let matrix = get_matrix(pdf, &stream.dict, b"Matrix").unwrap_or(Matrix::IDENTITY);
                 let ctm = matrix.then(&gs.ctm);
                 // A form's content is clipped to its BBox, and nothing inside can leave that clip.
-                let bbox = get_rect(pdf, &stream.dict, b"BBox")
-                    .map(|b| b.transform(&ctm))
-                    .filter(Rect::is_finite);
+                let raw_bbox = get_rect(pdf, &stream.dict, b"BBox").filter(Rect::is_finite);
+                let bbox = raw_bbox.map(|b| b.transform(&ctm)).filter(Rect::is_finite);
                 let outer = gs.clip.as_ref().map(|c| c.rect);
                 let rect = match (bbox, outer) {
                     (Some(b), Some(o)) => Some(o.intersect(&b)),
                     (b, o) => b.or(o),
                 };
+                let mut shapes: Vec<ClipShape> = bbox
+                    .and(raw_bbox)
+                    .map(|rect| ClipShape::Rect { rect, ctm })
+                    .into_iter()
+                    .collect();
+                let mut node = gs.clip.as_deref();
+                while let Some(n) = node {
+                    shapes.extend_from_slice(&n.shapes);
+                    node = n.parent.as_deref();
+                }
                 let clip = rect.map(|rect| {
                     Arc::new(ClipNode {
                         group: None,
                         rect,
+                        shapes,
                         parent: None,
                     })
                 });
                 let inner = GState {
                     ctm,
+                    base: ctm,
                     clip,
                     ..gs.clone()
                 };

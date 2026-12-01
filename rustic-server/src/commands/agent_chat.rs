@@ -619,14 +619,21 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
     let prep_started = std::time::Instant::now();
 
     // Phase A: precompute file-tree + file_history handle off the agent lock.
-    let task_project_id = {
+    let (task_project_id, or_prewarm) = {
         let agent = state.agent.lock_safe();
         let task = agent
             .tasks
             .get(&task_id)
             .ok_or_else(|| format!("Task not found: {}", task_id))?;
-        task.info.project_id.clone()
+        let or_prewarm = (task.info.provider_type == "OpenRouter").then(|| {
+            let allowed = agent.ai_config.allowed_providers_for(&task.info.model);
+            (task.info.model.clone(), allowed)
+        });
+        (task.info.project_id.clone(), or_prewarm)
     };
+    if let Some((model, allowed)) = or_prewarm {
+        rustic_app::host_ops::openrouter::prewarm_endpoint_limits(&model, allowed.as_deref()).await;
+    }
     let project_root_for_prep = {
         let workspace = state.workspace.lock_safe();
         workspace
@@ -2277,18 +2284,27 @@ fn build_turn_prep(
         }
     });
 
-    // OpenRouter per-model spec cache is private to agent_config.rs and not
-    // shareable from here. Degrade to None — get_context_window /
-    // max_output_tokens / cost fall back to the registry + user customs, same
-    // as desktop does on a cold OpenRouter catalogue.
-    let task_model_caps = agent.ai_config.capabilities_for(&task_model);
+    let mut task_model_caps = agent.ai_config.capabilities_for(&task_model);
+    let or_limits = if task_provider_type == "OpenRouter" {
+        rustic_app::host_ops::openrouter::openrouter_base_limits(&task_model)
+    } else {
+        None
+    };
+    // OpenRouter limits can't be edited in the UI, so the live catalogue wins
+    // over any stored per-model value.
+    if or_limits.is_some() {
+        task_model_caps.context_window = 0;
+        task_model_caps.max_output_tokens = 0;
+    }
     // A spec the user registered for this exact model id beats the per-provider
     // override and the static registry — otherwise a hand-registered
     // 1M-context model runs against its family's default window.
     let custom_ctx = if task_model_caps.context_window > 0 {
         task_model_caps.context_window
-    } else {
+    } else if provider_entry.custom_context_window > 0 {
         provider_entry.custom_context_window
+    } else {
+        or_limits.map(|(c, _)| c).unwrap_or(0)
     };
     let context_window = rustic_agent::task::condense::get_context_window(&task_model, custom_ctx);
 
@@ -2300,6 +2316,8 @@ fn build_turn_prep(
             registry_val
         } else if provider_entry.custom_max_output_tokens > 0 {
             provider_entry.custom_max_output_tokens
+        } else if let Some((_, m)) = or_limits.filter(|(_, m)| *m > 0) {
+            m
         } else {
             max_tokens
         }
@@ -2343,6 +2361,13 @@ fn build_turn_prep(
     } else {
         None
     };
+    let (context_window, resolved_max_tokens) =
+        rustic_app::host_ops::openrouter::clamp_to_pinned_endpoints(
+            &task_model,
+            allowed_providers.as_deref(),
+            context_window,
+            resolved_max_tokens,
+        );
 
     let config = ProviderConfig {
         api_key: resolved_api_key,

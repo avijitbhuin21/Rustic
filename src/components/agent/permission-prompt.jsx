@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Shield, ShieldAlert, TriangleAlert } from 'lucide-react';
 import {
   Dialog,
@@ -76,6 +76,7 @@ export function PermissionPrompt() {
 
   const approve = () => respond(true, { alwaysAllow });
   const deny = () => respond(false);
+  const approveRef = useRef(null);
 
   return (
     <Dialog
@@ -89,6 +90,11 @@ export function PermissionPrompt() {
       <DialogContent
         data-rustic-protected=""
         className="overflow-hidden sm:max-w-md"
+        onOpenAutoFocus={(e) => {
+          // Radix focuses the first button (Deny), so Enter would deny.
+          e.preventDefault();
+          approveRef.current?.focus();
+        }}
         onKeyDown={(e) => {
           if (e.key !== 'Enter') return;
           // Let focused buttons/checkboxes keep their native Enter behaviour.
@@ -161,6 +167,7 @@ export function PermissionPrompt() {
             Deny
           </Button>
           <Button
+            ref={approveRef}
             className={cn(
               risk === 'destructive' &&
                 'bg-danger text-on-status hover:bg-danger/90',

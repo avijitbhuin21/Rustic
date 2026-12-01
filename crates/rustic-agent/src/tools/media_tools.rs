@@ -85,6 +85,9 @@ fn video_unit_cost_per_second_usd(model: &str) -> f64 {
     if m.contains("veo-2") {
         return 0.35;
     }
+    if m.contains("gemini-omni") {
+        return 0.10;
+    }
     if m.contains("seedance-2") {
         return 0.20;
     }
@@ -105,7 +108,14 @@ fn video_unit_cost_per_second_usd(model: &str) -> f64 {
 /// last-frame bytes are dropped before the request is built.
 fn supports_last_frame(model: &str) -> bool {
     let m = model.to_lowercase();
-    m.contains("veo-3.1") || m.contains("veo-3-1")
+    m.contains("veo-3.1") || m.contains("veo-3-1") || is_gemini_omni(&m)
+}
+
+/// Gemini Omni Flash (`gemini-omni-1.1-flash`, `gemini-omni-flash-preview`)
+/// generates video through the Interactions API, not Veo's
+/// `predictLongRunning` (which 404s for it, tracker #23).
+fn is_gemini_omni(model: &str) -> bool {
+    model.to_lowercase().contains("gemini-omni")
 }
 
 /// Default clip length used for cost estimation when the model doesn't
@@ -1694,6 +1704,189 @@ async fn openai_generate_videos(
     Ok(out)
 }
 
+/// Builds the Interactions API request body for a Gemini Omni video.
+fn omni_request_body(
+    model: &str,
+    prompt: &str,
+    aspect: Option<&str>,
+    input_image: Option<(&str, &str)>,
+    last_frame: Option<(&str, &str)>,
+) -> Value {
+    let mut parts = Vec::new();
+    let mut text = prompt.to_string();
+    if let Some((b64, mime)) = input_image {
+        parts.push(json!({"type": "image", "data": b64, "mime_type": mime}));
+        // Without a tag Omni may treat the image as a loose reference; the
+        // tool's contract is "this image is the first frame".
+        text = match last_frame {
+            Some((b64_last, mime_last)) => {
+                parts.push(json!({"type": "image", "data": b64_last, "mime_type": mime_last}));
+                format!("<FIRST_FRAME> <LAST_FRAME> {text}")
+            }
+            None => format!("<FIRST_FRAME> {text}"),
+        };
+    }
+    parts.push(json!({"type": "text", "text": text}));
+    let mut format = json!({"type": "video", "delivery": "uri"});
+    if let Some(a) = aspect.filter(|a| matches!(*a, "16:9" | "9:16")) {
+        format["aspect_ratio"] = json!(a);
+    }
+    json!({"model": model, "input": parts, "response_format": format, "store": false})
+}
+
+/// The generated video (inline base64 or file URI) in an Interactions response.
+fn omni_video_output(resp: &Value) -> Option<(Option<String>, Option<String>)> {
+    let pick = |c: &Value| {
+        (c.get("type").and_then(Value::as_str) == Some("video")).then(|| {
+            (
+                c.get("data").and_then(Value::as_str).map(str::to_string),
+                c.get("uri").and_then(Value::as_str).map(str::to_string),
+            )
+        })
+    };
+    if let Some(v) = resp.get("output_video").and_then(pick_any_video) {
+        return Some(v);
+    }
+    resp.get("steps")?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|s| s.get("type").and_then(Value::as_str) == Some("model_output"))
+        .flat_map(|s| {
+            s.get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .find_map(pick)
+}
+
+/// Data/URI of an `output_video` object (SDK-style responses carry no `type`).
+fn pick_any_video(v: &Value) -> Option<(Option<String>, Option<String>)> {
+    let data = v.get("data").and_then(Value::as_str).map(str::to_string);
+    let uri = v.get("uri").and_then(Value::as_str).map(str::to_string);
+    (data.is_some() || uri.is_some()).then_some((data, uri))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gemini_omni_generate_videos(
+    provider: &ResolvedProvider,
+    model: &str,
+    prompt: &str,
+    count: u32,
+    aspect: Option<&str>,
+    input_image: Option<(&str, &str)>,
+    last_frame: Option<(&str, &str)>,
+    tool_use_id: &str,
+    context: &ToolContext,
+) -> Result<Vec<Vec<u8>>> {
+    use base64::Engine as _;
+    let base = provider
+        .base_url
+        .clone()
+        .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+    let base = base.trim_end_matches('/');
+    let url = format!("{base}/v1beta/interactions");
+    let body = omni_request_body(model, prompt, aspect, input_image, last_frame);
+    // One interaction is one synchronous generation (minutes at most).
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(900))
+        .build()?;
+    let mut out = Vec::new();
+    for idx in 0..count {
+        if check_cancel(context) {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        context.emit_progress(
+            tool_use_id,
+            &format!("Gemini Omni generating video {}/{}…", idx + 1, count),
+        );
+        let resp = client
+            .post(&url)
+            .header("x-goog-api-key", &provider.api_key)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Gemini Omni {} → {}",
+                status,
+                truncate(&text, 600)
+            ));
+        }
+        let j: Value = serde_json::from_str(&text)?;
+        if j.get("status").and_then(Value::as_str) == Some("failed") {
+            return Err(anyhow::anyhow!(
+                "Gemini Omni generation failed: {}",
+                truncate(&text, 400)
+            ));
+        }
+        let (data, uri) = omni_video_output(&j).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Gemini Omni: no video in response: {}",
+                truncate(&text, 400)
+            )
+        })?;
+        if let Some(d) = data {
+            out.push(base64::engine::general_purpose::STANDARD.decode(d.trim())?);
+            continue;
+        }
+        let uri = uri.unwrap_or_default();
+        let uri = if uri.starts_with('/') {
+            format!("{base}{uri}")
+        } else {
+            uri
+        };
+        // URI delivery: the file may still be processing; poll until ACTIVE.
+        if let Some(file_id) = uri
+            .split("files/")
+            .nth(1)
+            .map(|s| s.split([':', '?', '/']).next().unwrap_or(s).to_string())
+        {
+            let file_url = format!("{base}/v1beta/files/{file_id}");
+            let mut waited = 0u64;
+            loop {
+                let r = client
+                    .get(&file_url)
+                    .header("x-goog-api-key", &provider.api_key)
+                    .send()
+                    .await?;
+                let info: Value = serde_json::from_str(&r.text().await.unwrap_or_default())
+                    .unwrap_or(Value::Null);
+                match info.get("state").and_then(Value::as_str) {
+                    Some("ACTIVE") | None => break,
+                    Some("FAILED") => {
+                        return Err(anyhow::anyhow!("Gemini Omni: video file processing failed"))
+                    }
+                    _ => {}
+                }
+                if check_cancel(context) {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                if waited >= 300 {
+                    return Err(anyhow::anyhow!(
+                        "Gemini Omni: video file not ready after {waited}s"
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                waited += 5;
+            }
+        }
+        let dl = client
+            .get(&uri)
+            .header("x-goog-api-key", &provider.api_key)
+            .send()
+            .await?;
+        if !dl.status().is_success() {
+            return Err(anyhow::anyhow!("Gemini Omni download {}", dl.status()));
+        }
+        out.push(dl.bytes().await?.to_vec());
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn gemini_generate_videos(
     provider: &ResolvedProvider,
@@ -1707,6 +1900,20 @@ async fn gemini_generate_videos(
     tool_use_id: &str,
     context: &ToolContext,
 ) -> Result<Vec<Vec<u8>>> {
+    if is_gemini_omni(model) {
+        return gemini_omni_generate_videos(
+            provider,
+            model,
+            prompt,
+            count,
+            aspect,
+            input_image,
+            last_frame,
+            tool_use_id,
+            context,
+        )
+        .await;
+    }
     let base = provider
         .base_url
         .clone()
@@ -2131,6 +2338,108 @@ mod openrouter_image_tests {
             api_key: "k".into(),
             base_url: Some(base),
         }
+    }
+
+    #[test]
+    fn omni_body_tags_frames_and_requests_uri_delivery() {
+        let b = omni_request_body(
+            "gemini-omni-1.1-flash",
+            "a cat",
+            Some("9:16"),
+            Some(("AA", "image/png")),
+            Some(("BB", "image/png")),
+        );
+        assert_eq!(b["model"], "gemini-omni-1.1-flash");
+        assert_eq!(b["response_format"]["delivery"], "uri");
+        assert_eq!(b["response_format"]["aspect_ratio"], "9:16");
+        let input = b["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[2]["text"], "<FIRST_FRAME> <LAST_FRAME> a cat");
+        let plain = omni_request_body("gemini-omni-1.1-flash", "a cat", Some("1:1"), None, None);
+        assert_eq!(plain["input"][0]["text"], "a cat");
+        assert!(
+            plain["response_format"].get("aspect_ratio").is_none(),
+            "unsupported ratio dropped"
+        );
+        assert!(
+            is_gemini_omni("gemini-omni-1.1-flash") && !is_gemini_omni("veo-3.1-generate-preview")
+        );
+        assert!(supports_last_frame("gemini-omni-1.1-flash"));
+    }
+
+    #[tokio::test]
+    async fn omni_uses_interactions_api_and_downloads_inline_or_uri_video() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"MP4DATA");
+        let inline = format!(
+            r#"{{"status":"completed","steps":[{{"type":"user_input","content":[]}},{{"type":"model_output","content":[{{"type":"video","mime_type":"video/mp4","data":"{b64}"}}]}}]}}"#
+        );
+        let (base, seen) = mock(vec![("/v1beta/interactions", 200, inline)]).await;
+        let ctx = ToolContext::new_test(std::env::temp_dir()).0;
+        let p = ResolvedProvider {
+            kind: ProviderType::Gemini,
+            api_key: "k".into(),
+            base_url: Some(base),
+        };
+        let out = gemini_generate_videos(
+            &p,
+            "gemini-omni-1.1-flash",
+            "a cat",
+            1,
+            None,
+            None,
+            None,
+            None,
+            "t",
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, vec![b"MP4DATA".to_vec()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/v1beta/interactions"],
+            "never predictLongRunning"
+        );
+    }
+
+    #[tokio::test]
+    async fn omni_waits_for_the_file_then_downloads_a_uri_video() {
+        let interaction = r#"{"steps":[{"type":"model_output","content":[{"type":"video","uri":"/v1beta/files/abc:download?alt=media"}]}]}"#;
+        let (base, seen) = mock(vec![
+            ("/v1beta/interactions", 200, interaction.into()),
+            ("/v1beta/files/abc:download", 200, "MP4BYTES".into()),
+            ("/v1beta/files/abc", 200, r#"{"state":"ACTIVE"}"#.into()),
+        ])
+        .await;
+        let p = ResolvedProvider {
+            kind: ProviderType::Gemini,
+            api_key: "k".into(),
+            base_url: Some(base),
+        };
+        let ctx = ToolContext::new_test(std::env::temp_dir()).0;
+        let out = gemini_generate_videos(
+            &p,
+            "gemini-omni-1.1-flash",
+            "a cat",
+            1,
+            None,
+            None,
+            None,
+            None,
+            "t",
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, vec![b"MP4BYTES".to_vec()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/v1beta/interactions",
+                "/v1beta/files/abc",
+                "/v1beta/files/abc:download?alt=media"
+            ]
+        );
     }
 
     #[tokio::test]

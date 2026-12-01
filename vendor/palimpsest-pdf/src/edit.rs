@@ -7,8 +7,8 @@ use lopdf::{Dictionary, Document as Pdf, Object, ObjectId, Stream};
 use crate::content::{lex, put_matrix_op, put_name, put_num, put_nums, Tok, K};
 use crate::doc::{guarded, Anchor, Document, PageState, Step};
 use crate::geom::{Matrix, Rect};
-use crate::interp::{RawKind, RawText, StreamKey};
-use crate::model::ObjId;
+use crate::interp::{Raw, RawKind, RawText, StreamData, StreamKey};
+use crate::model::{ObjId, PageObject};
 use crate::util::deflate;
 use crate::{Error, Result};
 
@@ -79,6 +79,103 @@ fn shift_anchors(anchors: &mut Vec<Anchor>, key: StreamKey, splices: &[Splice]) 
         a.start = (i64::from(a.start) + delta).max(0) as u32;
         true
     });
+}
+
+/// How the operation of one object is rewritten.
+pub(crate) enum Rewrite {
+    /// Replaced where it stands. The object starts `offset` bytes into `bytes`, or is gone.
+    Here {
+        start: u32,
+        end: u32,
+        bytes: Vec<u8>,
+        offset: Option<u32>,
+    },
+    /// Replaced by `left`, and painted instead by `bytes` inserted at stream offset `at`.
+    Lifted {
+        start: u32,
+        end: u32,
+        left: Vec<u8>,
+        at: u32,
+        bytes: Vec<u8>,
+        offset: Option<u32>,
+    },
+}
+
+/// One splice of a rewrite: the lift it removes, and the lift it inserts with its offset.
+type Part = (Splice, Option<usize>, Option<(usize, Option<u32>)>);
+
+/// Turns the rewrites of one stream into splices in stream order, pointing each lifted
+/// object at the place its operation lands.
+pub(crate) fn settle(rewrites: Vec<Rewrite>) -> Vec<Splice> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut lifts = 0usize;
+    for rewrite in rewrites {
+        match rewrite {
+            Rewrite::Here {
+                start,
+                end,
+                bytes,
+                offset,
+            } => parts.push((
+                Splice {
+                    start,
+                    end,
+                    bytes,
+                    fate: offset.map_or(Fate::Remove, Fate::Keep),
+                },
+                None,
+                None,
+            )),
+            Rewrite::Lifted {
+                start,
+                end,
+                left,
+                at,
+                bytes,
+                offset,
+            } => {
+                parts.push((
+                    Splice {
+                        start,
+                        end,
+                        bytes: left,
+                        fate: Fate::Remove,
+                    },
+                    Some(lifts),
+                    None,
+                ));
+                parts.push((
+                    Splice {
+                        start: at,
+                        end: at,
+                        bytes,
+                        fate: Fate::Keep(0),
+                    },
+                    None,
+                    Some((lifts, offset)),
+                ));
+                lifts += 1;
+            }
+        }
+    }
+    parts.sort_by_key(|p| (p.0.start, p.0.end));
+    let mut landed: Vec<Option<u32>> = vec![None; lifts];
+    let mut delta = 0i64;
+    for (s, _, inserts) in &parts {
+        if let Some((lift, Some(offset))) = inserts {
+            landed[*lift] = Some((i64::from(s.start) + delta + i64::from(*offset)).max(0) as u32);
+        }
+        delta += s.bytes.len() as i64 - i64::from(s.end.saturating_sub(s.start));
+    }
+    parts
+        .into_iter()
+        .map(|(mut s, removes, _)| {
+            if let Some(lift) = removes {
+                s.fate = landed[lift].map_or(Fate::Remove, Fate::Absolute);
+            }
+            s
+        })
+        .collect()
 }
 
 impl Document {
@@ -343,7 +440,13 @@ impl Document {
     /// Looks up the stream, byte range and details of an object.
     fn target(&mut self, page: u32, id: ObjId) -> Result<Target> {
         let index = self.locate(page, id)?;
+        self.target_at(page, index)
+    }
+
+    /// Looks up the stream, byte range and details of the object at `index`.
+    fn target_at(&mut self, page: u32, index: usize) -> Result<Target> {
         let state = self.state(page)?;
+        let id = state.objects.objects.get(index).map_or(0, |o| o.id);
         let item = state
             .interp
             .items
@@ -361,7 +464,7 @@ impl Document {
             .to_vec();
         let text = match &item.kind {
             RawKind::Text(t) => Some(TextTarget::of(t)),
-            RawKind::Image(_) => None,
+            RawKind::Image(_) | RawKind::Path(_) => None,
         };
         Ok(Target {
             index,
@@ -374,7 +477,7 @@ impl Document {
         })
     }
 
-    /// Removes a text run or an image from the page.
+    /// Removes a text run, an image or a vector path from the page.
     pub fn delete(&mut self, page: u32, id: ObjId) -> Result<()> {
         let t = self.target(page, id)?;
         let mut bytes = vec![b' '];
@@ -397,16 +500,58 @@ impl Document {
         Ok(())
     }
 
-    /// Applies an affine transform, given in page space, to a text run or an image.
+    /// Applies an affine transform, given in page space, to a text run, an image or a
+    /// vector path.
     ///
     /// When the object would leave a clipping path that surrounds it, it is lifted out
     /// of that clip group and painted right after it; see [`Placement`].
     pub fn transform(&mut self, page: u32, id: ObjId, transform: &Matrix) -> Result<Placement> {
-        let t = self.target(page, id)?;
-        let singular = || Error::Unsupported("the object has no area to transform".into());
+        let index = self.locate(page, id)?;
+        self.transform_all("transform", page, &[index], transform)
+    }
+
+    /// Applies one page-space transform to several objects of a page as a single step.
+    pub(crate) fn transform_all(
+        &mut self,
+        label: &'static str,
+        page: u32,
+        indices: &[usize],
+        transform: &Matrix,
+    ) -> Result<Placement> {
         if !transform.is_finite() || transform.invert().is_none() {
             return Err(Error::Unsupported("the transform is not invertible".into()));
         }
+        let mut by_key: Vec<(StreamKey, Vec<Rewrite>)> = Vec::new();
+        let mut placement = Placement::default();
+        for &index in indices {
+            let (key, rewrite, placed) = self.rewrite(page, index, transform)?;
+            placement.lifted |= placed.lifted;
+            placement.clipped |= placed.clipped;
+            match by_key.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, list)) => list.push(rewrite),
+                None => by_key.push((key, vec![rewrite])),
+            }
+        }
+        let mut step = self.begin(label, page);
+        for (key, list) in by_key {
+            if let Err(e) = self.splice(&mut step, page, key, settle(list)) {
+                self.rollback(step);
+                return Err(e);
+            }
+        }
+        self.commit(step);
+        Ok(placement)
+    }
+
+    /// Works out how the operation of the object at `index` changes under a page-space transform.
+    fn rewrite(
+        &mut self,
+        page: u32,
+        index: usize,
+        transform: &Matrix,
+    ) -> Result<(StreamKey, Rewrite, Placement)> {
+        let t = self.target_at(page, index)?;
+        let singular = || Error::Unsupported("the object has no area to transform".into());
         // `local` acts in the operation's own user space and has the same effect on the page.
         let local = t
             .to_page
@@ -414,33 +559,23 @@ impl Document {
             .then(&t.to_page.invert().ok_or_else(singular)?);
         let lift = plan_lift(self.state(page)?, t.index, transform, &local);
         if let Lift::Out { at, bytes, offset } = lift {
-            let mut removal = vec![b' '];
+            let mut left = vec![b' '];
             if let Some(text) = &t.text {
-                text.put_removal(&mut removal);
+                text.put_removal(&mut left);
             }
-            let shift = removal.len() as i64 - i64::from(t.end - t.start);
-            let landed = (i64::from(at) + shift + offset as i64).max(0) as u32;
-            let splices = vec![
-                Splice {
-                    start: t.start,
-                    end: t.end,
-                    bytes: removal,
-                    fate: Fate::Absolute(landed),
-                },
-                Splice {
-                    start: at,
-                    end: at,
-                    bytes,
-                    fate: Fate::Keep(0),
-                },
-            ];
-            let mut step = self.begin("transform", page);
-            self.splice(&mut step, page, t.key, splices)?;
-            self.commit(step);
-            return Ok(Placement {
+            let rewrite = Rewrite::Lifted {
+                start: t.start,
+                end: t.end,
+                left,
+                at,
+                bytes,
+                offset: Some(offset as u32),
+            };
+            let placement = Placement {
                 lifted: true,
                 clipped: false,
-            });
+            };
+            return Ok((t.key, rewrite, placement));
         }
         let clipped = matches!(lift, Lift::Clipped);
         let mut bytes = Vec::with_capacity(t.op.len() + 96);
@@ -456,11 +591,25 @@ impl Document {
             Some(text) => {
                 bytes.push(b' ');
                 let pure_move = transform.0[..4] == [1.0, 0.0, 0.0, 1.0];
-                let to_text = text
-                    .tm
-                    .then(&t.to_page)
+                let unit = (text.size * text.th).abs() > 1e-9;
+                let full = text.tm.then(&t.to_page);
+                let to_text = full.invert().filter(|_| pure_move && unit);
+                // The transform as it acts on the run's own text space. When it only
+                // scales along and across the baseline, the run is resized through its
+                // font size and horizontal scale and the text matrix stays as it is.
+                let scaled = full
                     .invert()
-                    .filter(|_| pure_move && (text.size * text.th).abs() > 1e-9);
+                    .map(|inv| full.then(transform).then(&inv))
+                    .filter(|m| {
+                        let [a, b, c, d, _, _] = m.0;
+                        let tol = 1e-9 * a.abs().max(d.abs());
+                        !pure_move
+                            && unit
+                            && a > 1e-6
+                            && d > 1e-6
+                            && b.abs() <= tol
+                            && c.abs() <= tol
+                    });
                 if let Some(to_text) = to_text {
                     // A plain move leaves the text matrix alone: the run is shifted along its
                     // baseline by a glyph-less TJ and across it by text rise, and both are
@@ -485,6 +634,46 @@ impl Document {
                     }
                     if text.followed {
                         text.put_advance(&mut bytes, -vx);
+                    }
+                } else if let Some(Matrix([a, _, _, d, e, f])) = scaled {
+                    // Glyphs, kerning and spacing all scale with the font size across the
+                    // baseline and with the horizontal scale along it.
+                    let rise = d * text.rise + f;
+                    let state = |out: &mut Vec<u8>, size: f64, th: f64, k: f64| {
+                        put_name(out, &text.font_name);
+                        out.push(b' ');
+                        put_nums(out, &[size]);
+                        out.extend_from_slice(b"Tf ");
+                        put_nums(out, &[th * 100.0]);
+                        out.extend_from_slice(b"Tz ");
+                        for (value, name) in [(text.tc, "Tc "), (text.tw, "Tw ")] {
+                            if value != 0.0 {
+                                put_nums(out, &[value * k]);
+                                out.extend_from_slice(name.as_bytes());
+                            }
+                        }
+                    };
+                    text.put_line_move(&mut bytes);
+                    text.put_advance(&mut bytes, e);
+                    state(&mut bytes, text.size * d, text.th * a / d, d);
+                    if rise != text.rise {
+                        put_nums(&mut bytes, &[rise]);
+                        bytes.extend_from_slice(b"Ts ");
+                    }
+                    offset = bytes.len();
+                    if matches!(text.show, K::Quote | K::DQuote) {
+                        put_show(&mut bytes, &t.op, text.show)?;
+                    } else {
+                        bytes.extend_from_slice(&t.op);
+                    }
+                    bytes.push(b' ');
+                    state(&mut bytes, text.size, text.th, 1.0);
+                    if rise != text.rise {
+                        put_nums(&mut bytes, &[text.rise]);
+                        bytes.extend_from_slice(b"Ts ");
+                    }
+                    if text.followed {
+                        text.put_advance(&mut bytes, text.advance - e - a * text.advance);
                     }
                 } else {
                     if text.show == K::DQuote {
@@ -517,19 +706,17 @@ impl Document {
                 }
             }
         }
-        let mut step = self.begin("transform", page);
-        let splice = Splice {
+        let rewrite = Rewrite::Here {
             start: t.start,
             end: t.end,
             bytes,
-            fate: Fate::Keep(offset as u32),
+            offset: Some(offset as u32),
         };
-        self.splice(&mut step, page, t.key, vec![splice])?;
-        self.commit(step);
-        Ok(Placement {
+        let placement = Placement {
             lifted: false,
             clipped,
-        })
+        };
+        Ok((t.key, rewrite, placement))
     }
 
     /// Moves an object by `(dx, dy)` points in page space.
@@ -574,7 +761,7 @@ enum Lift {
 }
 
 /// Writes the string or array of a show operation followed by `Tj` or `TJ`.
-fn put_show(out: &mut Vec<u8>, op: &[u8], show: K) -> Result<()> {
+pub(crate) fn put_show(out: &mut Vec<u8>, op: &[u8], show: K) -> Result<()> {
     let lexed = lex(op, 4);
     let unreadable = || Error::Unsupported("the text operation could not be read".into());
     if show == K::TJ {
@@ -596,6 +783,99 @@ fn put_show(out: &mut Vec<u8>, op: &[u8], show: K) -> Result<()> {
     Ok(())
 }
 
+/// The part of an object that must be visible for it to count as shown: the whole quad
+/// of an image or path, and for text the band from the baseline to about x-height. Font
+/// boxes are taller than the ink, and producers such as Word clip cells tighter than that.
+pub(crate) fn core_quad(item: &Raw, object: &PageObject) -> [(f64, f64); 4] {
+    let RawKind::Text(t) = &item.kind else {
+        return object.quad;
+    };
+    let span = t.font.ascent - t.font.descent;
+    let (lo, hi) = if span > 1e-6 {
+        (
+            (-t.font.descent / span).clamp(0.0, 1.0),
+            ((0.45 - t.font.descent) / span).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 1.0)
+    };
+    let mix = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    let q = object.quad;
+    [
+        mix(q[0], q[3], lo),
+        mix(q[1], q[2], lo),
+        mix(q[1], q[2], hi),
+        mix(q[0], q[3], hi),
+    ]
+}
+
+/// The box of a quad after `m` is applied.
+pub(crate) fn quad_bound(quad: &[(f64, f64); 4], m: &Matrix) -> Rect {
+    let (x, y) = m.apply(quad[0].0, quad[0].1);
+    let mut r = Rect::new(x, y, x, y);
+    quad[1..].iter().for_each(|p| {
+        let (x, y) = m.apply(p.0, p.1);
+        r.add_point(x, y);
+    });
+    r
+}
+
+/// Where an object lands when it leaves the clip group opened by the `q` at operation
+/// `group`: the stream offset after the group's closing `Q`.
+pub(crate) fn group_end(stream: &StreamData, group: u32) -> u32 {
+    let mut depth = 0usize;
+    for op in stream.lexed.ops.iter().skip(group as usize) {
+        match op.k {
+            K::Save => depth += 1,
+            K::Restore => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return op.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    stream.bytes.len() as u32
+}
+
+/// Opens a group for a lifted object: `q`, its matrix and the graphics state it was
+/// painted with, and for text also `BT`, the font, the text state and the text matrix.
+pub(crate) fn put_lift_head(out: &mut Vec<u8>, stream: &StreamData, item: &Raw, cm: &Matrix) {
+    out.extend_from_slice(b" q ");
+    put_matrix_op(out, cm, "cm");
+    for &(s, a, b) in item.state.iter().flatten() {
+        if s == item.stream {
+            out.extend_from_slice(stream.bytes.get(a as usize..b as usize).unwrap_or(&[]));
+            out.push(b' ');
+        }
+    }
+    let RawKind::Text(t) = &item.kind else {
+        return;
+    };
+    out.extend_from_slice(b"BT ");
+    put_name(out, &t.font_name);
+    out.push(b' ');
+    put_nums(out, &[t.size]);
+    out.extend_from_slice(b"Tf ");
+    for (value, default, name) in [
+        (t.tc, 0.0, "Tc"),
+        (t.tw, 0.0, "Tw"),
+        (t.th * 100.0, 100.0, "Tz"),
+        (t.rise, 0.0, "Ts"),
+    ] {
+        if value != default {
+            put_nums(out, &[value]);
+            out.extend_from_slice(name.as_bytes());
+            out.push(b' ');
+        }
+    }
+    if t.render != 0 {
+        out.extend_from_slice(format!("{} Tr ", t.render).as_bytes());
+    }
+    put_matrix_op(out, &t.tm, "Tm");
+}
+
 /// Decides whether the object at `index` must leave a clip group, and builds its new operation.
 fn plan_lift(state: &PageState, index: usize, transform: &Matrix, local: &Matrix) -> Lift {
     let (Some(item), Some(object)) = (
@@ -610,42 +890,8 @@ fn plan_lift(state: &PageState, index: usize, transform: &Matrix, local: &Matrix
     ) else {
         return Lift::No;
     };
-    // The part of the object that must be visible for it to count as shown: the whole
-    // quad of an image, and for text the band from the baseline to about x-height. Font
-    // boxes are taller than the ink, and producers such as Word clip cells tighter than that.
-    let core = match &item.kind {
-        RawKind::Text(t) => {
-            let span = t.font.ascent - t.font.descent;
-            let (lo, hi) = if span > 1e-6 {
-                (
-                    (-t.font.descent / span).clamp(0.0, 1.0),
-                    ((0.45 - t.font.descent) / span).clamp(0.0, 1.0),
-                )
-            } else {
-                (0.0, 1.0)
-            };
-            let mix = |a: (f64, f64), b: (f64, f64), t: f64| {
-                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-            };
-            let q = object.quad;
-            [
-                mix(q[0], q[3], lo),
-                mix(q[1], q[2], lo),
-                mix(q[1], q[2], hi),
-                mix(q[0], q[3], hi),
-            ]
-        }
-        RawKind::Image(_) => object.quad,
-    };
-    let bound = |quad: &[(f64, f64); 4], m: &Matrix| {
-        let (x, y) = m.apply(quad[0].0, quad[0].1);
-        let mut r = Rect::new(x, y, x, y);
-        quad[1..].iter().for_each(|p| {
-            let (x, y) = m.apply(p.0, p.1);
-            r.add_point(x, y);
-        });
-        r
-    };
+    let core = core_quad(item, object);
+    let bound = quad_bound;
     let (now, next) = (
         bound(&object.quad, &to_user),
         bound(&object.quad, &transform.then(&to_user)),
@@ -681,63 +927,22 @@ fn plan_lift(state: &PageState, index: usize, transform: &Matrix, local: &Matrix
     let Some(outer_inv) = outer.invert() else {
         return Lift::Clipped;
     };
-    let mut depth = 0usize;
-    let mut at = stream.bytes.len() as u32;
-    for op in stream.lexed.ops.iter().skip(group as usize) {
-        match op.k {
-            K::Save => depth += 1,
-            K::Restore => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    at = op.end;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
+    let at = group_end(stream, group);
     let op = stream
         .bytes
         .get(item.start as usize..item.end as usize)
         .unwrap_or(&[]);
     let mut bytes = Vec::with_capacity(op.len() + 160);
-    bytes.extend_from_slice(b" q ");
-    put_matrix_op(&mut bytes, &local.then(&item.ctm).then(&outer_inv), "cm");
-    for &(s, a, b) in item.state.iter().flatten() {
-        if s == item.stream {
-            bytes.extend_from_slice(stream.bytes.get(a as usize..b as usize).unwrap_or(&[]));
-            bytes.push(b' ');
-        }
-    }
-    let offset;
+    put_lift_head(
+        &mut bytes,
+        stream,
+        item,
+        &local.then(&item.ctm).then(&outer_inv),
+    );
+    let offset = bytes.len();
     match &item.kind {
-        RawKind::Image(_) => {
-            offset = bytes.len();
-            bytes.extend_from_slice(op);
-        }
+        RawKind::Image(_) | RawKind::Path(_) => bytes.extend_from_slice(op),
         RawKind::Text(t) => {
-            bytes.extend_from_slice(b"BT ");
-            put_name(&mut bytes, &t.font_name);
-            bytes.push(b' ');
-            put_nums(&mut bytes, &[t.size]);
-            bytes.extend_from_slice(b"Tf ");
-            for (value, default, name) in [
-                (t.tc, 0.0, "Tc"),
-                (t.tw, 0.0, "Tw"),
-                (t.th * 100.0, 100.0, "Tz"),
-                (t.rise, 0.0, "Ts"),
-            ] {
-                if value != default {
-                    put_nums(&mut bytes, &[value]);
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b' ');
-                }
-            }
-            if t.render != 0 {
-                bytes.extend_from_slice(format!("{} Tr ", t.render).as_bytes());
-            }
-            put_matrix_op(&mut bytes, &t.tm, "Tm");
-            offset = bytes.len();
             if put_show(&mut bytes, op, t.show).is_err() {
                 return Lift::Clipped;
             }
@@ -772,12 +977,14 @@ struct TextTarget {
     tw: f64,
     rise: f64,
     followed: bool,
+    font_name: std::sync::Arc<[u8]>,
 }
 
 impl TextTarget {
     /// Copies the state needed to rewrite a run's operation.
     fn of(t: &RawText) -> Self {
         TextTarget {
+            font_name: t.font_name.clone(),
             show: t.show,
             tm: t.tm,
             tlm_after: t.tlm_after,

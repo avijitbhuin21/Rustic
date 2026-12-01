@@ -33,6 +33,10 @@ const MAX_TITLE: usize = 160;
 const MAX_BODY: usize = 20_000;
 const RATE_LIMIT: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(3600);
+/// Creates handled at once; each may buffer up to ~51 MB of uploads in memory.
+const MAX_CONCURRENT_CREATES: usize = 4;
+/// Statuses: `open`, `fixed` (fixed in source, not in a release yet), `closed` (released, or closed without a fix).
+const STATUSES: &[&str] = &["open", "fixed", "closed"];
 const KINDS: &[&str] = &["bug", "feature", "question"];
 const SOURCES: &[&str] = &["web", "agent", "api"];
 
@@ -51,6 +55,8 @@ const SCHEMA: &[&str] = &[
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         closed_at TIMESTAMPTZ
     )",
+    "ALTER TABLE issues ADD COLUMN IF NOT EXISTS fixed_at TIMESTAMPTZ",
+    "ALTER TABLE issues ADD COLUMN IF NOT EXISTS released_in TEXT",
     "CREATE INDEX IF NOT EXISTS issues_status_created ON issues (status, created_at DESC)",
     "CREATE TABLE IF NOT EXISTS issue_attachments (
         id BIGSERIAL PRIMARY KEY,
@@ -72,13 +78,78 @@ const SCHEMA: &[&str] = &[
 #[derive(Clone)]
 pub struct IssuesState {
     db: Option<PgPool>,
-    limiter: Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>,
+    limiter: RateLimiter,
+    uploads: Arc<tokio::sync::Semaphore>,
+}
+
+/// Per-client sliding-window limiter. A slot is reserved before the work starts, so
+/// concurrent requests cannot all pass the check; IPv6 clients are keyed by their /64.
+#[derive(Clone)]
+pub(crate) struct RateLimiter {
+    limit: usize,
+    hits: Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>,
+}
+
+impl RateLimiter {
+    /// A limiter allowing `limit` uses per client per [`RATE_WINDOW`].
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, hits: Arc::default() }
+    }
+
+    /// Reserve one use for `ip`; `None` when its window is full.
+    pub(crate) fn try_reserve(&self, ip: IpAddr) -> Option<Instant> {
+        let key = limiter_key(ip);
+        let mut map = self.hits.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, v| v.iter().any(|t| t.elapsed() < RATE_WINDOW));
+        }
+        let hits = map.entry(key).or_default();
+        hits.retain(|t| t.elapsed() < RATE_WINDOW);
+        if hits.len() >= self.limit {
+            return None;
+        }
+        let now = Instant::now();
+        hits.push(now);
+        Some(now)
+    }
+
+    /// Give back a reservation that stored nothing (validation error, duplicate, DB failure).
+    pub(crate) fn release(&self, ip: IpAddr, slot: Instant) {
+        let mut map = self.hits.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hits) = map.get_mut(&limiter_key(ip)) {
+            if let Some(pos) = hits.iter().position(|t| *t == slot) {
+                hits.remove(pos);
+            }
+        }
+    }
+}
+
+/// IPv4 as-is; IPv6 truncated to its /64, since one client usually controls a whole /64.
+fn limiter_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
 }
 
 impl IssuesState {
     /// State without a database: every API call answers 503 (local static-only runs).
     pub fn disabled() -> Self {
-        Self { db: None, limiter: Arc::default() }
+        Self::with_db(None)
+    }
+
+    fn with_db(db: Option<PgPool>) -> Self {
+        Self {
+            db,
+            limiter: RateLimiter::new(RATE_LIMIT),
+            uploads: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CREATES)),
+        }
     }
 
     /// Lazily connect to `DATABASE_URL`, then migrate + apply moderation actions in the background.
@@ -114,29 +185,12 @@ impl IssuesState {
             }
             tracing::error!("issues database never became ready");
         });
-        Self { db: Some(pool), limiter: Arc::default() }
+        Self::with_db(Some(pool))
     }
 
     /// The database pool, for the other APIs that share it.
     pub fn pool(&self) -> Option<PgPool> {
         self.db.clone()
-    }
-
-    /// True when `ip` may create another issue now (does not record the attempt).
-    fn may_create(&self, ip: IpAddr) -> bool {
-        let mut map = self.limiter.lock().unwrap_or_else(|p| p.into_inner());
-        let hits = map.entry(ip).or_default();
-        hits.retain(|t| t.elapsed() < RATE_WINDOW);
-        hits.len() < RATE_LIMIT
-    }
-
-    /// Count a successful create against `ip`.
-    fn record_create(&self, ip: IpAddr) {
-        let mut map = self.limiter.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(ip).or_default().push(Instant::now());
-        if map.len() > 10_000 {
-            map.retain(|_, v| v.iter().any(|t| t.elapsed() < RATE_WINDOW));
-        }
     }
 }
 
@@ -327,9 +381,13 @@ async fn create_issue(
         Err(r) => return r,
     };
     let ip = client_ip(req.headers(), addr);
-    if !st.may_create(ip) {
+    let Some(slot) = st.limiter.try_reserve(ip) else {
         return err(StatusCode::TOO_MANY_REQUESTS, format!("rate limit: at most {RATE_LIMIT} new issues per hour"));
-    }
+    };
+    let Ok(_permit) = st.uploads.clone().try_acquire_owned() else {
+        st.limiter.release(ip, slot);
+        return err(StatusCode::SERVICE_UNAVAILABLE, "the issue tracker is busy, try again in a moment");
+    };
     let is_json = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -358,17 +416,22 @@ async fn create_issue(
     };
     let issue = match parsed.and_then(NewIssue::validate) {
         Ok(i) => i,
-        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => {
+            st.limiter.release(ip, slot);
+            return err(StatusCode::BAD_REQUEST, msg);
+        }
     };
     if issue.honeypot {
-        // Looks accepted to the bot; nothing is stored.
+        // Looks accepted to the bot; nothing is stored, but the slot stays used.
         return (StatusCode::CREATED, Json(json!({ "id": 0 }))).into_response();
     }
     let id = match insert_issue(&pool, &issue).await {
         Ok(id) => id,
-        Err(e) => return db_err(e),
+        Err(e) => {
+            st.limiter.release(ip, slot);
+            return db_err(e);
+        }
     };
-    st.record_create(ip);
     tracing::info!(id, source = %issue.source, files = issue.files.len(), "issue created");
     (
         StatusCode::CREATED,
@@ -417,15 +480,15 @@ struct ListQuery {
     per_page: Option<i64>,
 }
 
-/// `GET /api/issues?status=open|closed|all&q=&page=&per_page=` — newest first.
+/// `GET /api/issues?status=open|fixed|closed|all&q=&page=&per_page=` — newest first.
 async fn list_issues(State(st): State<IssuesState>, Query(q): Query<ListQuery>) -> Response {
     let pool = match db_or_503(&st) {
         Ok(p) => p,
         Err(r) => return r,
     };
     let status = match q.status.as_deref().unwrap_or("open") {
-        s @ ("open" | "closed" | "all") => s.to_string(),
-        _ => return err(StatusCode::BAD_REQUEST, "status must be open, closed or all"),
+        s if s == "all" || STATUSES.contains(&s) => s.to_string(),
+        _ => return err(StatusCode::BAD_REQUEST, "status must be open, fixed, closed or all"),
     };
     let search = q.q.unwrap_or_default().trim().chars().take(100).collect::<String>();
     let pattern = format!("%{}%", search.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
@@ -436,6 +499,7 @@ async fn list_issues(State(st): State<IssuesState>, Query(q): Query<ListQuery>) 
         "SELECT i.id, i.title, i.kind, i.status, i.source, LEFT(i.body, 240) AS excerpt,
                 EXTRACT(EPOCH FROM i.created_at)::BIGINT AS created_at,
                 EXTRACT(EPOCH FROM i.closed_at)::BIGINT AS closed_at,
+                EXTRACT(EPOCH FROM i.fixed_at)::BIGINT AS fixed_at, i.released_in,
                 (SELECT COUNT(*) FROM issue_attachments a WHERE a.issue_id = i.id) AS attachments
          FROM issues i WHERE {filter}
          ORDER BY i.created_at DESC LIMIT $4 OFFSET $5"
@@ -462,13 +526,15 @@ async fn list_issues(State(st): State<IssuesState>, Query(q): Query<ListQuery>) 
         Ok(n) => n,
         Err(e) => return db_err(e),
     };
-    let mut counts = json!({ "open": 0, "closed": 0 });
+    let mut counts = json!({ "open": 0, "fixed": 0, "closed": 0 });
     match sqlx::query("SELECT status, COUNT(*) AS n FROM issues GROUP BY status").fetch_all(pool).await {
         Ok(cs) => {
             for r in cs {
                 let s: String = r.try_get("status").unwrap_or_default();
                 let n: i64 = r.try_get("n").unwrap_or(0);
-                counts[s] = json!(n);
+                if STATUSES.contains(&s.as_str()) {
+                    counts[s] = json!(n);
+                }
             }
         }
         Err(e) => return db_err(e),
@@ -485,6 +551,8 @@ async fn list_issues(State(st): State<IssuesState>, Query(q): Query<ListQuery>) 
                 "excerpt": r.try_get::<String, _>("excerpt").unwrap_or_default(),
                 "created_at": r.try_get::<i64, _>("created_at").unwrap_or_default(),
                 "closed_at": r.try_get::<Option<i64>, _>("closed_at").unwrap_or_default(),
+                "fixed_at": r.try_get::<Option<i64>, _>("fixed_at").unwrap_or_default(),
+                "released_in": r.try_get::<Option<String>, _>("released_in").unwrap_or_default(),
                 "attachments": r.try_get::<i64, _>("attachments").unwrap_or_default(),
             })
         })
@@ -501,7 +569,8 @@ async fn get_issue(State(st): State<IssuesState>, Path(id): Path<i64>) -> Respon
     let row = sqlx::query(
         "SELECT id, title, body, kind, status, source, app_version, os, resolution,
                 EXTRACT(EPOCH FROM created_at)::BIGINT AS created_at,
-                EXTRACT(EPOCH FROM closed_at)::BIGINT AS closed_at
+                EXTRACT(EPOCH FROM closed_at)::BIGINT AS closed_at,
+                EXTRACT(EPOCH FROM fixed_at)::BIGINT AS fixed_at, released_in
          FROM issues WHERE id = $1",
     )
     .bind(id)
@@ -547,6 +616,8 @@ async fn get_issue(State(st): State<IssuesState>, Path(id): Path<i64>) -> Respon
         "resolution": r.try_get::<Option<String>, _>("resolution").unwrap_or_default(),
         "created_at": r.try_get::<i64, _>("created_at").unwrap_or_default(),
         "closed_at": r.try_get::<Option<i64>, _>("closed_at").unwrap_or_default(),
+        "fixed_at": r.try_get::<Option<i64>, _>("fixed_at").unwrap_or_default(),
+        "released_in": r.try_get::<Option<String>, _>("released_in").unwrap_or_default(),
         "attachments": attachments,
     }))
     .into_response()
@@ -593,11 +664,16 @@ async fn get_attachment(State(st): State<IssuesState>, Path((id, aid)): Path<(i6
 pub struct Action {
     /// Unique, never reused — each id is applied once.
     pub id: String,
-    /// `close`, `reopen` or `delete`.
+    /// `fix` (fixed in source, not released), `release`, `close`, `reopen` or `delete`.
     pub op: String,
-    pub issue: i64,
+    /// Target issue. Optional only for `release`, where leaving it out releases every `fixed` issue.
+    #[serde(default)]
+    pub issue: Option<i64>,
     #[serde(default)]
     pub resolution: Option<String>,
+    /// App version a `release` (or `close`) shipped in, e.g. `0.8.7`.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -640,25 +716,49 @@ pub async fn apply_actions(pool: &PgPool, actions: &[Action]) -> Result<usize, s
         if !fresh {
             continue;
         }
-        let res = match a.op.as_str() {
-            "close" => sqlx::query("UPDATE issues SET status = 'closed', closed_at = now(), resolution = $2 WHERE id = $1")
-                .bind(a.issue)
-                .bind(&a.resolution)
-                .execute(&mut *tx)
-                .await?,
-            "reopen" => sqlx::query("UPDATE issues SET status = 'open', closed_at = NULL, resolution = NULL WHERE id = $1")
-                .bind(a.issue)
-                .execute(&mut *tx)
-                .await?,
-            "delete" => sqlx::query("DELETE FROM issues WHERE id = $1").bind(a.issue).execute(&mut *tx).await?,
-            other => {
-                tracing::warn!(id = %a.id, op = other, "unknown issue action — skipped");
+        let version = a.version.as_deref().map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty());
+        let res = match (a.op.as_str(), a.issue) {
+            ("fix", Some(issue)) => sqlx::query(
+                "UPDATE issues SET status = 'fixed', fixed_at = COALESCE(fixed_at, now()), closed_at = NULL,
+                        released_in = NULL, resolution = COALESCE($2, resolution) WHERE id = $1",
+            )
+            .bind(issue)
+            .bind(&a.resolution)
+            .execute(&mut *tx)
+            .await?,
+            ("release", issue) if version.is_some() => sqlx::query(
+                "UPDATE issues SET status = 'closed', closed_at = now(), released_in = $2,
+                        fixed_at = COALESCE(fixed_at, now()), resolution = COALESCE($3, resolution)
+                 WHERE ($1::BIGINT IS NULL AND status = 'fixed') OR id = $1",
+            )
+            .bind(issue)
+            .bind(version)
+            .bind(&a.resolution)
+            .execute(&mut *tx)
+            .await?,
+            ("close", Some(issue)) => sqlx::query(
+                "UPDATE issues SET status = 'closed', closed_at = now(), resolution = $2, released_in = $3 WHERE id = $1",
+            )
+            .bind(issue)
+            .bind(&a.resolution)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?,
+            ("reopen", Some(issue)) => sqlx::query(
+                "UPDATE issues SET status = 'open', closed_at = NULL, fixed_at = NULL, released_in = NULL, resolution = NULL WHERE id = $1",
+            )
+            .bind(issue)
+            .execute(&mut *tx)
+            .await?,
+            ("delete", Some(issue)) => sqlx::query("DELETE FROM issues WHERE id = $1").bind(issue).execute(&mut *tx).await?,
+            (other, _) => {
+                tracing::warn!(id = %a.id, op = other, "unknown or incomplete issue action (missing issue or version) — skipped");
                 tx.rollback().await?;
                 continue;
             }
         };
         tx.commit().await?;
-        tracing::info!(id = %a.id, op = %a.op, issue = a.issue, matched = res.rows_affected(), "issue action applied");
+        tracing::info!(id = %a.id, op = %a.op, issue = ?a.issue, matched = res.rows_affected(), "issue action applied");
         applied += 1;
     }
     Ok(applied)
@@ -702,14 +802,25 @@ mod tests {
 
     #[test]
     fn rate_limits_per_ip() {
-        let st = IssuesState::disabled();
+        let lim = RateLimiter::new(RATE_LIMIT);
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let mut last = None;
         for _ in 0..RATE_LIMIT {
-            assert!(st.may_create(ip));
-            st.record_create(ip);
+            last = lim.try_reserve(ip);
+            assert!(last.is_some());
         }
-        assert!(!st.may_create(ip));
-        assert!(st.may_create("203.0.113.8".parse().unwrap()));
+        assert!(lim.try_reserve(ip).is_none());
+        assert!(lim.try_reserve("203.0.113.8".parse().unwrap()).is_some());
+        lim.release(ip, last.unwrap());
+        assert!(lim.try_reserve(ip).is_some());
+    }
+
+    #[test]
+    fn ipv6_is_limited_per_slash_64() {
+        let lim = RateLimiter::new(1);
+        assert!(lim.try_reserve("2001:db8:1:2::1".parse().unwrap()).is_some());
+        assert!(lim.try_reserve("2001:db8:1:2:ffff::9".parse().unwrap()).is_none());
+        assert!(lim.try_reserve("2001:db8:1:3::1".parse().unwrap()).is_some());
     }
 
     #[test]

@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "palimpsest-pdf"
-version = "0.1.4"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "lopdf",
@@ -5706,7 +5706,7 @@ dependencies = [
 
 [[package]]
 name = "rustic"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

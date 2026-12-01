@@ -50,7 +50,10 @@
     if (withId) wrap.append(el('span', 'mono', `#${issue.id}`));
     wrap.append(el('span', `iss-tag ${issue.kind}`, issue.kind));
     if (issue.source === 'agent') wrap.append(el('span', 'iss-tag agent', 'via agent'));
-    const when = issue.status === 'closed' && issue.closed_at ? `closed ${ago(issue.closed_at)}` : `opened ${ago(issue.created_at)}`;
+    if (issue.status === 'closed' && issue.released_in) wrap.append(el('span', 'iss-tag st-closed', `released in v${issue.released_in}`));
+    const when = issue.status === 'closed' && issue.closed_at ? `closed ${ago(issue.closed_at)}`
+      : issue.status === 'fixed' && issue.fixed_at ? `fixed ${ago(issue.fixed_at)}`
+      : `opened ${ago(issue.created_at)}`;
     wrap.append(el('span', null, when));
     if (issue.attachments) wrap.append(el('span', null, `${issue.attachments} file${issue.attachments === 1 ? '' : 's'}`));
     return wrap;
@@ -60,7 +63,7 @@
     const li = el('li', 'iss-item');
     li.tabIndex = 0;
     li.setAttribute('role', 'button');
-    li.append(el('span', `iss-dot${issue.status === 'closed' ? ' closed' : ''}`));
+    li.append(el('span', `iss-dot${issue.status === 'closed' ? ' closed' : issue.status === 'fixed' ? ' fixed' : ''}`));
     const main = el('div', 'iss-item-main');
     main.append(el('h3', 'iss-item-title', issue.title));
     if (issue.excerpt) main.append(el('p', 'iss-item-excerpt', issue.excerpt));
@@ -91,13 +94,15 @@
       if (seq !== state.seq) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       $('count-open').textContent = data.counts?.open ?? 0;
+      $('count-fixed').textContent = data.counts?.fixed ?? 0;
       $('count-closed').textContent = data.counts?.closed ?? 0;
       state.total = data.total || 0;
       const items = (data.issues || []).map(renderItem);
       if (reset) list.replaceChildren(...items); else list.append(...items);
       const shown = list.querySelectorAll('.iss-item').length;
       empty.hidden = shown > 0;
-      empty.textContent = state.q ? 'No issues match your search.' : state.status === 'open' ? 'No open issues. Nice.' : 'No closed issues yet.';
+      const EMPTY = { open: 'No open issues. Nice.', fixed: 'Nothing waiting for a release.', closed: 'No released fixes yet.' };
+      empty.textContent = state.q ? 'No issues match your search.' : EMPTY[state.status] || 'No issues.';
       more.hidden = shown >= state.total;
     } catch (e) {
       if (seq !== state.seq) return;
@@ -127,7 +132,8 @@
       if (!res.ok) throw new Error(issue.error || `HTTP ${res.status}`);
       $('detail-title').textContent = issue.title;
       const meta = $('detail-meta');
-      meta.append(el('span', `iss-tag ${issue.status === 'closed' ? '' : 'feature'}`, issue.status));
+      const LABEL = { open: 'open', fixed: 'fixed, not released', closed: issue.released_in ? 'released' : 'closed' };
+      meta.append(el('span', `iss-tag st-${issue.status}`, LABEL[issue.status] || issue.status));
       meta.append(tags({ ...issue, attachments: 0 }, false));
       if (issue.app_version) meta.append(el('span', null, `v${issue.app_version}`));
       if (issue.os) meta.append(el('span', null, issue.os));

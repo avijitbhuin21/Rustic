@@ -2,6 +2,21 @@
 // dialog auto-shows it once when the running app version matches.
 export const CHANGELOG = [
   {
+    version: '0.8.7',
+    date: 'December 2026',
+    entries: [
+      { tag: 'new', text: 'The agent can read and edit PDFs: `pdf_inspect` lists the text, images and shapes on each page, and `pdf_edit` moves, resizes, retypes, duplicates or removes them, then saves the file.' },
+      { tag: 'improved', text: 'Edit page content in the PDF preview: drag a corner handle to resize an object, and copy and paste objects with Cmd/Ctrl+C and Cmd/Ctrl+V.' },
+      { tag: 'improved', text: 'Spreadsheets: a new "Fit to content" toolbar button sizes the sheet\'s columns and rows so every cell shows in full; long text wraps.' },
+      { tag: 'improved', text: 'OpenRouter: when you pin a model to specific providers, the context size and maximum output shown and used are those of the smallest pinned provider.' },
+      { tag: 'fixed', text: 'video_create and animate work with Gemini Omni models, which are now sent to the Interactions API.' },
+      { tag: 'fixed', text: 'Sub-agents no longer fail with "Tool names must be unique" when two MCP servers provide a tool with the same name.' },
+      { tag: 'fixed', text: 'MCP servers added while a chat was running get their number and array arguments sent with the right types again, and a failed remote MCP call now shows the server\'s error message.' },
+      { tag: 'fixed', text: 'In the permission prompt, Enter now approves and Esc denies. Enter used to deny.' },
+      { tag: 'improved', text: 'Notifications appear in the top-right corner, below the title bar and the tab row.' },
+    ],
+  },
+  {
     version: '0.8.6',
     date: 'November 2026',
     entries: [

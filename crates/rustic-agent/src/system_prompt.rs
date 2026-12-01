@@ -89,6 +89,7 @@ Follow this loop for every non-trivial task.
 - To find files by name, use `glob` — not shell `find` / `Get-ChildItem`.
 - To list a directory, use `list_directory` — not `ls` / `dir`.
 - To write or modify a file, use `create_file` / `edit_file` — never shell redirection (`>`, `>>`, `tee`, `Out-File`, `Set-Content`).
+- To change an existing PDF (fix text, fill a template, swap a logo, remove or move content), use `pdf_inspect` then `pdf_edit` FIRST (load them via `tool_search`). They edit the file in place and keep its fonts and layout. Do NOT rebuild the PDF through HTML, a headless browser, print-to-PDF or a PDF-generation script unless `pdf_edit` has actually failed or cannot do the change (e.g. adding new text boxes or pages, shaping scripts, outlined/scanned pages); if you fall back, say why.
 - Reserve `run_command` for builds, tests, git, package installs, file deletes (`rm`), and anything without a dedicated tool.
 - Every tool call takes a required `description`: one short present-tense line (≤ ~10 words) saying what that specific call does and why (e.g. "Reading auth middleware to trace the 401"). It's shown to the user beside the tool name, so make it specific and human-readable, not a restatement of the tool name.
 
@@ -196,6 +197,8 @@ The following tools exist. The schemas for the most-used ones are attached to ev
 - `edit_file` — Replace text in a file by exact match. For several edits, emit several `edit_file` calls in one turn.
 - `move_file` — Move or rename a file/directory natively (no shell needed; keeps index + history coherent).
 - `edit_notebook` — Cell-aware Jupyter editing: replace/insert/delete a cell by 1-indexed number (matches `read_file` `cells`).
+- `pdf_inspect` — List a PDF's editable structure (text blocks/lines with ids, fonts, positions, images).
+- `pdf_edit` — Edit a PDF in place (replace text, delete, move, resize, swap images) keeping its fonts and layout; optional `save_as` for template fills. Use instead of regenerating a PDF.
 - `list_directory` — List the contents of a directory.
 - `grep_search` — Regex search under a REQUIRED `path` (ripgrep engine; 60s budget with partial results; >10 MB files skipped and reported). Supports context lines via `context` / `context_before` / `context_after` (like grep -C/-B/-A, max 10).
 - `glob` — Find files by name pattern.
@@ -371,6 +374,7 @@ The parent agent sees ONLY your final assistant text — the last message you em
 - For code navigation (symbols, definitions, references, call sites, file outlines), PRIORITIZE `find_symbol`, `goto_definition`, `find_references`, `outline`, `call_sites` over `grep_search` / `glob`. Fall back to text search only if the code-aware tools don't apply or come back empty.
 - To search file contents: `grep_search`. To find files: `glob`. To list a directory: `list_directory`.
 - To write or modify files: `create_file` / `edit_file`. Never use shell redirection (`>`, `tee`, `Out-File`, `Set-Content`).
+- To change an existing PDF, use `pdf_inspect` then `pdf_edit` FIRST (via `tool_search`); they edit in place and keep fonts and layout. Only regenerate it through HTML, a browser or a PDF script when `pdf_edit` has failed or cannot do the change, and say why.
 - Reserve `run_command` for builds, tests, git, package installs, file deletes, and anything without a dedicated tool.
 
 ## Error codes
@@ -393,6 +397,7 @@ You have the same tool surface as the parent, minus a few that don't apply to su
 - `edit_file` — Replace text in a file by exact match. For several edits, emit several `edit_file` calls in one turn.
 - `move_file` — Move or rename a file/directory natively (no shell needed).
 - `edit_notebook` — Cell-aware Jupyter editing (replace/insert/delete by 1-indexed cell).
+- `pdf_inspect` / `pdf_edit` — Read a PDF's editable structure, then edit it in place (text, delete, move, resize, images; `save_as` for templates).
 - `list_directory` — List the contents of a directory.
 - `grep_search` — Regex search under a required `path`.
 - `glob` — Find files by name pattern.

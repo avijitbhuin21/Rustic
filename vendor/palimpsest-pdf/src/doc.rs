@@ -8,7 +8,7 @@ use crate::content::{lex, K};
 use crate::geom::{Matrix, Rect};
 use crate::interp::{interpret, FontCache, Interp, Limits, Raw, RawKind, StreamKey};
 use crate::model::{
-    GlyphBox, ImageInfo, ObjId, ObjectKind, PageObject, PageObjects, PageText, TextRun,
+    GlyphBox, ImageInfo, ObjId, ObjectKind, PageObject, PageObjects, PageText, PathInfo, TextRun,
 };
 use crate::util::{get, get_dict, get_rect, num, stream_data};
 use crate::{Error, PageSummary, Result};
@@ -183,17 +183,23 @@ impl Document {
                 Object::Dictionary(d) => d.has(b"ByteRange") && d.has(b"Contents"),
                 _ => false,
             });
-        let marked = catalog
-            .and_then(|c| get_dict(&self.pdf, c, b"MarkInfo"))
-            .and_then(|m| get(&self.pdf, m, b"Marked"))
-            .is_some_and(|m| m.as_bool().unwrap_or(false));
         DocInfo {
             pages: self.pages.len(),
             version: self.pdf.version.clone(),
             was_encrypted: self.was_encrypted,
             signed,
-            tagged: marked || catalog.is_some_and(|c| c.has(b"StructTreeRoot")),
+            tagged: self.is_tagged(),
         }
+    }
+
+    /// True for a tagged PDF: the catalog marks it so or carries a structure tree.
+    pub(crate) fn is_tagged(&self) -> bool {
+        let catalog = self.pdf.catalog().ok();
+        let marked = catalog
+            .and_then(|c| get_dict(&self.pdf, c, b"MarkInfo"))
+            .and_then(|m| get(&self.pdf, m, b"Marked"))
+            .is_some_and(|m| m.as_bool().unwrap_or(false));
+        marked || catalog.is_some_and(|c| c.has(b"StructTreeRoot"))
     }
 
     /// Resolves a 1-based page number.
@@ -332,6 +338,20 @@ fn build_object(item: &Raw, id: ObjId, z: u32, to_page: &Matrix) -> PageObject {
         ]
     };
     match &item.kind {
+        RawKind::Path(path) => {
+            let b = path.bbox;
+            PageObject {
+                id,
+                z,
+                bbox: b.transform(to_page),
+                quad: corners(to_page, b.x0, b.y0, b.x1, b.y1),
+                in_form: item.depth > 0,
+                kind: ObjectKind::Path(PathInfo {
+                    fill: path.fill,
+                    stroke: path.stroke,
+                }),
+            }
+        }
         RawKind::Image(image) => {
             let m = item.ctm.then(to_page);
             PageObject {
@@ -403,6 +423,7 @@ fn classify(interp: &Interp, objects: &[PageObject], width: f64, height: f64) ->
             ObjectKind::Text(t) if t.invisible => hidden = true,
             ObjectKind::Text(_) => visible = true,
             ObjectKind::Image(_) => covered = covered.max(o.bbox.width() * o.bbox.height()),
+            ObjectKind::Path(_) => {}
         }
     }
     let scanned = covered >= 0.5 * width * height;

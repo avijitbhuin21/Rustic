@@ -110,7 +110,7 @@ fn name_supports(provider_type: &str, cap: ModelCapability, id: &str) -> bool {
             any(&["whisper", "transcribe", "audio"]) && !any(&["tts", "realtime"])
         }
         ("Gemini", ModelCapability::ImageGen) => any(&["image", "imagen"]),
-        ("Gemini", ModelCapability::VideoGen) => m.contains("veo"),
+        ("Gemini", ModelCapability::VideoGen) => any(&["veo", "gemini-omni"]),
         ("Gemini", ModelCapability::AudioInput) => {
             m.starts_with("gemini-")
                 && !any(&[
@@ -572,6 +572,8 @@ mod capability_tests {
             VideoGen,
             "veo-3.1-generate-preview"
         ));
+        assert!(name_supports("Gemini", VideoGen, "gemini-omni-1.1-flash"));
+        assert!(!name_supports("Gemini", ImageGen, "gemini-omni-1.1-flash"));
         assert!(name_supports("Gemini", AudioInput, "gemini-2.5-flash"));
         assert!(!name_supports(
             "Gemini",

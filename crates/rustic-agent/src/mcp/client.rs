@@ -649,9 +649,10 @@ impl RemoteTransport {
                 let status = resp.status();
                 if !status.is_success() {
                     return Err(anyhow::anyhow!(
-                        "MCP remote request '{}' failed: HTTP {}",
+                        "MCP remote request '{}' failed: HTTP {}{}",
                         method,
-                        status
+                        status,
+                        error_body_suffix(resp)
                     ));
                 }
                 unwrap_rpc(read_jsonrpc_from_response(resp, id)?)
@@ -774,6 +775,32 @@ fn post_json(
         builder = builder.header(k.as_str(), v.as_str());
     }
     Ok(builder.send()?)
+}
+
+/// Format a failed response's body as `": <message>"` (JSON-RPC error message when present, else trimmed text).
+fn error_body_suffix(resp: reqwest::blocking::Response) -> String {
+    let body = read_capped_body(resp).unwrap_or_default();
+    let text = String::from_utf8_lossy(&body);
+    let msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| text.trim().to_string());
+    let msg: String = msg
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(400)
+        .collect();
+    if msg.is_empty() {
+        String::new()
+    } else {
+        format!(": {msg}")
+    }
 }
 
 /// Extract the JSON-RPC response for `want_id` from a Streamable HTTP

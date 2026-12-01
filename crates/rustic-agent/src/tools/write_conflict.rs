@@ -385,6 +385,7 @@ impl From<WriteToolLabel> for super::guarded_write::WriteTool {
         match label.0 {
             "create_file" => WriteTool::CreateFile,
             "edit_notebook" => WriteTool::EditNotebook,
+            "pdf_edit" => WriteTool::EditPdf,
             "move_file" => WriteTool::MoveFile,
             "resolver" => WriteTool::Resolver,
             _ => WriteTool::EditFile,

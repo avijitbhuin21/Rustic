@@ -9,13 +9,7 @@
 //! Storage is the tracker's Postgres. Moderation has no public endpoint: hiding
 //! a theme is declared in `theme-actions.json` and applied once per deploy.
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, DefaultBodyLimit, Path, Query, State},
@@ -29,7 +23,7 @@ use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use tower_http::set_header::SetResponseHeaderLayer;
 
-use crate::issues::client_ip;
+use crate::issues::{client_ip, RateLimiter};
 
 /// Theme file format this site accepts (the app's `themes::FORMAT`).
 pub const FORMAT: u64 = 2;
@@ -41,7 +35,6 @@ const MAX_AUTHOR: usize = 80;
 const MAX_VERSION: usize = 20;
 const MAX_DESCRIPTION: usize = 300;
 const RATE_LIMIT: usize = 10;
-const RATE_WINDOW: Duration = Duration::from_secs(3600);
 
 /// The color slots of one mode, in file order.
 pub const COLOR_SLOTS: [&str; 31] = [
@@ -93,13 +86,13 @@ const SCHEMA: &[&str] = &[
 #[derive(Clone)]
 pub struct ThemesState {
     db: Option<PgPool>,
-    limiter: Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>,
+    limiter: RateLimiter,
 }
 
 impl ThemesState {
     /// State without a database: every API call answers 503.
     pub fn disabled() -> Self {
-        Self { db: None, limiter: Arc::default() }
+        Self { db: None, limiter: RateLimiter::new(RATE_LIMIT) }
     }
 
     /// Use the tracker's pool; create tables, load seed themes and apply moderation in the background.
@@ -124,24 +117,7 @@ impl ThemesState {
             }
             tracing::error!("theme park database never became ready");
         });
-        Self { db: Some(pool), limiter: Arc::default() }
-    }
-
-    /// True when `ip` may share another theme now (does not record the attempt).
-    fn may_share(&self, ip: IpAddr) -> bool {
-        let mut map = self.limiter.lock().unwrap_or_else(|p| p.into_inner());
-        let hits = map.entry(ip).or_default();
-        hits.retain(|t| t.elapsed() < RATE_WINDOW);
-        hits.len() < RATE_LIMIT
-    }
-
-    /// Count a stored share against `ip`.
-    fn record_share(&self, ip: IpAddr) {
-        let mut map = self.limiter.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(ip).or_default().push(Instant::now());
-        if map.len() > 10_000 {
-            map.retain(|_, v| v.iter().any(|t| t.elapsed() < RATE_WINDOW));
-        }
+        Self { db: Some(pool), limiter: RateLimiter::new(RATE_LIMIT) }
     }
 }
 
@@ -569,27 +545,37 @@ async fn share_theme(
         Err(r) => return r,
     };
     let ip = client_ip(&headers, addr);
-    if !st.may_share(ip) {
+    let Some(slot) = st.limiter.try_reserve(ip) else {
         return err(StatusCode::TOO_MANY_REQUESTS, format!("rate limit: at most {RATE_LIMIT} shared themes per hour"));
-    }
+    };
     let body = match body {
         Ok(Json(v)) => v,
-        Err(e) => return err(StatusCode::BAD_REQUEST, e.body_text()),
+        Err(e) => {
+            st.limiter.release(ip, slot);
+            return err(StatusCode::BAD_REQUEST, e.body_text());
+        }
     };
     // Spam trap, same as the tracker: looks accepted, nothing is stored.
     if body.get("website").and_then(Value::as_str).is_some_and(|w| !w.trim().is_empty()) {
         return (StatusCode::CREATED, Json(json!({ "id": 0 }))).into_response();
     }
     let Some(pack) = body.get("pack") else {
+        st.limiter.release(ip, slot);
         return err(StatusCode::BAD_REQUEST, "send the theme as { \"pack\": { … } }");
     };
     let shared = match canonical_pack(pack) {
         Ok(p) => p,
-        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => {
+            st.limiter.release(ip, slot);
+            return err(StatusCode::BAD_REQUEST, msg);
+        }
     };
-    let (status, id, existing) = match store_theme(&pool, &shared).await {
+    let stored = store_theme(&pool, &shared).await;
+    if !matches!(stored, Ok(Stored::New(_))) {
+        st.limiter.release(ip, slot);
+    }
+    let (status, id, existing) = match stored {
         Ok(Stored::New(id)) => {
-            st.record_share(ip);
             tracing::info!(id, name = %shared.name, modes = %shared.modes, "theme shared");
             (StatusCode::CREATED, id, false)
         }
@@ -838,13 +824,12 @@ mod tests {
     #[test]
     fn rate_limits_shares_per_ip() {
         let st = ThemesState::disabled();
-        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
         for _ in 0..RATE_LIMIT {
-            assert!(st.may_share(ip));
-            st.record_share(ip);
+            assert!(st.limiter.try_reserve(ip).is_some());
         }
-        assert!(!st.may_share(ip));
-        assert!(st.may_share("203.0.113.8".parse().unwrap()));
+        assert!(st.limiter.try_reserve(ip).is_none());
+        assert!(st.limiter.try_reserve("203.0.113.8".parse().unwrap()).is_some());
     }
 
     /// Runs against a real Postgres when `TEST_DATABASE_URL` is set; skipped otherwise.
