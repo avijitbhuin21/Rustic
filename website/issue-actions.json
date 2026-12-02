@@ -50,6 +50,16 @@
     { "id": "2026-12-02-fix-25", "op": "fix", "issue": 25 },
     { "id": "2026-12-02-fix-26", "op": "fix", "issue": 26 },
     { "id": "2026-12-02-fix-27", "op": "fix", "issue": 27 },
-    { "id": "2026-12-02-release-0.8.7", "op": "release", "version": "0.8.7" }
+    { "id": "2026-12-02-release-0.8.7", "op": "release", "version": "0.8.7" },
+    { "id": "2026-12-02-purge-test-28", "op": "delete", "issue": 28 },
+    { "id": "2026-12-02-purge-test-29", "op": "delete", "issue": 29 },
+    { "id": "2026-12-02-purge-test-30", "op": "delete", "issue": 30 },
+    { "id": "2026-12-02-purge-test-31", "op": "delete", "issue": 31 },
+    { "id": "2026-12-02-purge-test-32", "op": "delete", "issue": 32 },
+    { "id": "2026-12-02-purge-test-33", "op": "delete", "issue": 33 },
+    { "id": "2026-12-02-purge-test-34", "op": "delete", "issue": 34 },
+    { "id": "2026-12-02-purge-test-35", "op": "delete", "issue": 35 },
+    { "id": "2026-12-02-purge-test-36", "op": "delete", "issue": 36 },
+    { "id": "2026-12-02-purge-test-37", "op": "delete", "issue": 37 }
   ]
 }

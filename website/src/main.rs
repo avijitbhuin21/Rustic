@@ -4,7 +4,7 @@ mod issues;
 mod themes;
 
 use axum::{
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::get,
     Router,
@@ -15,6 +15,13 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
     trace::TraceLayer,
 };
+
+/// Site-wide Content-Security-Policy. Every page loads only same-origin scripts, styles, fonts and
+/// images; `style-src 'unsafe-inline'` is kept because the theme preview applies styles at runtime,
+/// and `connect-src` also allows the one external call: the latest-release lookup on the home page.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://api.github.com; frame-src 'self'; \
+frame-ancestors 'self'; base-uri 'none'; object-src 'none'; form-action 'self'";
 
 /// Liveness probe used by Railway's healthcheck.
 async fn healthz() -> impl IntoResponse {
@@ -63,6 +70,22 @@ fn app(static_dir: PathBuf, issues_state: issues::IssuesState, themes_state: the
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("SAMEORIGIN"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
         ))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
