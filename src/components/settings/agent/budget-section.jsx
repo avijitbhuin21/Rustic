@@ -89,6 +89,7 @@ export function BudgetSection() {
   const [softTurnLimit, setSoftTurnLimit] = useState(50);
   const [condenseEnabled, setCondenseEnabled] = useState(false);
   const [condenseK, setCondenseK] = useState(400);
+  const [hubChildren, setHubChildren] = useState(4);
 
   const refresh = async () => {
     if (!isTauri()) return;
@@ -118,6 +119,7 @@ export function BudgetSection() {
         setSoftTurnEnabled(true);
         setSoftTurnLimit(b.soft_turn_limit);
       }
+      if (Number(b.max_hub_children) > 0) setHubChildren(Number(b.max_hub_children));
     } catch {}
   };
   useEffect(() => { refresh(); }, []);
@@ -128,6 +130,7 @@ export function BudgetSection() {
         maxConcurrentStreams: streamsEnabled ? Number(streams) : null,
         dailyCostCeilingCents: ceilingEnabled ? Math.max(0, Math.round(Number(ceilingUsd) * 100)) : null,
         softTurnLimit: softTurnEnabled ? Math.max(1, Number(softTurnLimit) || 50) : null,
+        maxHubChildren: Math.min(32, Math.max(1, Number(hubChildren) || 4)),
       });
       await invoke('set_condense_threshold', {
         tokens: condenseEnabled ? Math.max(10, Number(condenseK) || 0) * 1000 : 0,
@@ -200,6 +203,26 @@ export function BudgetSection() {
               className="h-7 w-16 text-xs"
             />
             <span className="text-[11px] text-muted-foreground">calls</span>
+          </div>
+        </div>
+
+        <div className="flex items-start justify-between gap-3 px-3 py-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[13px] font-medium">
+              All projects: running child tasks
+              <InfoTip>
+                How many tasks one "All projects" chat may have running at once in your projects
+                (Rustic chats and Claude Code / Codex / Antigravity sessions together). Default 4.
+              </InfoTip>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Input
+              type="number" min={1} max={32} value={hubChildren}
+              onChange={(e) => setHubChildren(parseInt(e.target.value, 10) || 1)}
+              className="h-7 w-16 text-xs"
+            />
+            <span className="text-[11px] text-muted-foreground">tasks</span>
           </div>
         </div>
 

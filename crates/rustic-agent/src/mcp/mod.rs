@@ -814,6 +814,15 @@ impl McpManager {
         Ok(())
     }
 
+    /// Remove `name` from project `root`'s disabled list and refresh the cache,
+    /// so a pool server re-added from inside that project routes there again.
+    pub fn enable_pool_server_in_project(&mut self, root: &Path, name: &str) -> Result<()> {
+        project_files::set_disabled(root, name, false)?;
+        self.project_disabled
+            .insert(project_key(root), project_files::read_disabled(root));
+        Ok(())
+    }
+
     /// How server `name` looks from project `root` (entry, enabled, status).
     pub fn project_server_view(&mut self, root: &Path, name: &str) -> Result<McpProjectServerView> {
         let _ = self.load_project_scope_gated(&project_files::mcp_json_path(root));
@@ -2074,6 +2083,18 @@ mod project_scope_tests {
             mgr.effective_ids_for_project(&other),
             vec!["user-a".to_string(), "user-b".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn re_enabling_a_pool_server_clears_the_project_disabled_entry() {
+        let (base, root, mut mgr) = setup(POOL);
+        project_files::set_disabled(&root, "a", true).unwrap();
+        load_trusted(&mut mgr, &root);
+        assert!(mgr.effective_config_for_project(&root, "a").is_none());
+        mgr.enable_pool_server_in_project(&root, "a").unwrap();
+        assert!(mgr.effective_config_for_project(&root, "a").is_some());
+        assert!(!project_files::read_disabled(&root).contains("a"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

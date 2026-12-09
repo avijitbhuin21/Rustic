@@ -87,10 +87,20 @@ fn signature_for_op(op: &PermissionOp) -> Option<String> {
         // Per tool: approving one tool for the session says nothing about
         // the others the same server offers.
         PermissionOp::McpTool { tool, .. } => Some(format!("mcp:{tool}")),
+        PermissionOp::HubAction { action, .. } => Some(format!("hub:{action}")),
     }
 }
 
 impl PermissionBroker {
+    /// Whether `task_id` has a permission prompt waiting on the user.
+    pub fn has_pending_for_task(&self, task_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|r| r.task_id == task_id)
+    }
+
     pub fn new() -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),

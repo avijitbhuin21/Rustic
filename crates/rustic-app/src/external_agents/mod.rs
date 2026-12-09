@@ -24,6 +24,7 @@ pub mod activity;
 pub mod antigravity;
 pub mod hooks;
 pub mod launcher;
+pub mod nudge;
 pub mod service;
 pub mod spool;
 

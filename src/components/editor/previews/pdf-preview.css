@@ -24,6 +24,12 @@
   transform-origin: 0 0;
   z-index: 1;
   caret-color: transparent;
+  /* The layer covers the whole page, so it must not be selectable itself:
+     a drag that starts in a gap or over an image pans (grab cursor). Only
+     the text spans re-enable selection, which overrides the viewport's
+     select-none. */
+  user-select: none;
+  -webkit-user-select: none;
   /* --total-scale-factor set inline per render. */
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
@@ -46,6 +52,8 @@
   position: absolute;
   white-space: pre;
   cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
   transform-origin: 0% 0%;
 }
 
@@ -55,7 +63,14 @@
 
 .rustic-pdf-textlayer span[role='img'] {
   user-select: none;
-  cursor: default;
+  -webkit-user-select: none;
+  cursor: inherit;
+}
+
+/* "Select anywhere" toggle: drags that start in gaps select too. */
+.select-text .rustic-pdf-textlayer {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .rustic-pdf-textlayer ::selection {

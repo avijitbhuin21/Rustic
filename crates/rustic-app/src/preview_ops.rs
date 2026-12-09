@@ -159,6 +159,7 @@ pub fn write_file_base64(path: &str, data: &str) -> Result<u64, String> {
     }
 
     std::fs::write(file_path, &bytes).map_err(|e| e.to_string())?;
+    rustic_agent::file_history::FileHistory::note_user_save(file_path);
     Ok(bytes.len() as u64)
 }
 

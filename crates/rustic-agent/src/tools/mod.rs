@@ -4,6 +4,7 @@ pub mod extension_tools;
 pub mod file_ops;
 pub(crate) mod guarded_write;
 pub mod history;
+pub mod hub_tools;
 pub mod media_tools;
 pub mod notebook;
 pub mod pdf_edit;
@@ -390,6 +391,16 @@ pub struct ToolContext {
     /// Host view onto concurrent peer tasks. `None` in tests / embedded
     /// contexts, and for sub-agents (peer coordination is the host task's job).
     pub peer_agents: Option<Arc<dyn crate::task::peer_broker::PeerAgents>>,
+    /// Cross-project manager view; `Some` only for tasks in the Rustic-Agent
+    /// hub project. Its tools are stripped from every other task's pool.
+    pub hub_agents: Option<Arc<dyn crate::task::hub_broker::HubAgents>>,
+    /// Other project roots the read tools (read_file, list_directory,
+    /// grep_search, glob) may reach by absolute path. Empty except for hub tasks.
+    pub extra_read_roots: Arc<Vec<PathBuf>>,
+    /// Other-project write targets this turn's direct edits resolved to (hub
+    /// tasks only): routes each edit's file-history capture to the project it
+    /// lands in instead of the task's own.
+    pub hub_write_targets: Arc<std::sync::Mutex<Vec<crate::task::hub_broker::HubWriteTarget>>>,
     /// When true, write/execute tools are rejected; agent can still read and propose.
     pub is_plan_mode: bool,
     /// Concurrent-stream cap + daily cost ceiling; sub-agents share the parent's handle.
@@ -543,6 +554,9 @@ impl ToolContext {
             blocked_writes: Arc::new(Mutex::new(Vec::new())),
             agent_terminals: None,
             peer_agents: None,
+            hub_agents: None,
+            extra_read_roots: Arc::new(Vec::new()),
+            hub_write_targets: Arc::default(),
             is_plan_mode: false,
             budget: crate::budget::Budget::new(&crate::budget::BudgetSettings::default()),
             ask_user_broker: Arc::new(crate::task::ask_user_broker::AskUserBroker::new()),
@@ -647,6 +661,13 @@ impl BuiltinTools {
                 | "read_history"
                 | "check_other_active_agents"
                 | "message_other_agent"
+                | "list_projects"
+                | "create_project"
+                | "spawn_task"
+                | "list_tasks"
+                | "check_task"
+                | "message_task"
+                | "stop_task"
         )
     }
 
@@ -680,6 +701,9 @@ impl BuiltinTools {
                 | "call_sites"
                 | "tool_search"
                 | "check_other_active_agents"
+                | "list_projects"
+                | "list_tasks"
+                | "check_task"
                 | "list_themes"
                 | "read_theme"
         )
@@ -733,6 +757,7 @@ impl BuiltinTools {
         defs.extend(code_intel::definitions());
         defs.extend(history::definitions());
         defs.extend(peer_tools::definitions());
+        defs.extend(hub_tools::definitions());
         defs.push(crate::task::tool_search::tool_search_def());
         defs
     }
@@ -796,6 +821,7 @@ impl ToolExecutor for BuiltinTools {
             "check_other_active_agents" | "message_other_agent" => {
                 peer_tools::execute(name, params, context).await
             }
+            n if hub_tools::handles(n) => hub_tools::execute(name, params, context).await,
             "tool_search" => crate::task::tool_search::execute(params, context).await,
             _ => Ok(ToolOutput {
                 content: format!("Unknown tool: {}", name),

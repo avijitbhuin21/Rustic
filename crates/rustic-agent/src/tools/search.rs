@@ -343,7 +343,7 @@ async fn execute_grep_one(
 
     // Same rule as the other file tools: inside the project, unless the user
     // has granted the task access to all files.
-    let search_path = match crate::tools::file_ops::resolve_with_scope(context, path_param) {
+    let search_path = match crate::tools::file_ops::resolve_for_read(context, path_param) {
         Ok(p) => p,
         Err(out) => return Ok(out),
     };
@@ -836,7 +836,7 @@ async fn execute_glob_one(params: Value, context: &ToolContext) -> Result<ToolOu
     }
 
     let search_root = match params["path"].as_str().filter(|s| !s.is_empty()) {
-        Some(p) => match crate::tools::file_ops::resolve_with_scope(context, p) {
+        Some(p) => match crate::tools::file_ops::resolve_for_read(context, p) {
             Ok(root) => root,
             Err(out) => return Ok(out),
         },

@@ -43,8 +43,23 @@ pub async fn dispatch(
         "film_open" => film_open(ctx, args),
         "film_close" => film_close(args),
         "page_preview_open" => page_preview_open(ctx, args),
+        "preview_trusted_ports" => ok(crate::proxy::trusted_ports(&ctx.state)),
+        "set_preview_trusted" => set_preview_trusted(ctx, args),
         _ => return None,
     })
+}
+
+/// Mark a path-mode preview port as trusted (runs unsandboxed on the IDE origin) or not.
+fn set_preview_trusted(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct A {
+        port: u16,
+        trusted: bool,
+    }
+    let a: A = parse(args)?;
+    ok(crate::proxy::set_trusted_port(
+        &ctx.state, a.port, a.trusted,
+    )?)
 }
 
 /// Rich previews (HEIC/RAW/TIFF/ICNS, archives, SQLite) — same shared

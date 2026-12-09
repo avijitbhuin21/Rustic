@@ -177,7 +177,7 @@ fn prune_missing_projects(
         let ws = ctx.state().workspace.lock_safe();
         ws.projects
             .iter()
-            .filter(|p| !p.root_path.is_dir())
+            .filter(|p| !p.root_path.is_dir() && !rustic_app::hub::is_hub_project(&p.id))
             .cloned()
             .collect()
     };
@@ -209,6 +209,9 @@ fn prune_missing_projects(
 }
 
 fn remove_project(ctx: &ServerContext, project_id: &str) -> Result<(), ApiError> {
+    if rustic_app::hub::is_hub_project(project_id) {
+        return Err("The Rustic-Agent hub cannot be removed.".to_string().into());
+    }
     let project_path = {
         let ws = ctx.state().workspace.lock_safe();
         ws.projects

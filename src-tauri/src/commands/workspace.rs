@@ -219,6 +219,9 @@ struct WorkspaceIndexStatusEvent {
 
 #[tauri::command]
 pub async fn remove_project(state: State<'_, AppState>, project_id: String) -> Result<(), String> {
+    if rustic_app::hub::is_hub_project(&project_id) {
+        return Err("The Rustic-Agent hub cannot be removed.".into());
+    }
     // Find the project path before removing so we can stop its watcher
     let project_path = {
         let workspace = state.workspace.lock().map_err(|e| e.to_string())?;
@@ -272,7 +275,7 @@ pub async fn prune_missing_projects(state: State<'_, AppState>) -> Result<Vec<Pr
         workspace
             .projects
             .iter()
-            .filter(|p| !p.root_path.is_dir())
+            .filter(|p| !p.root_path.is_dir() && !rustic_app::hub::is_hub_project(&p.id))
             .cloned()
             .collect()
     };

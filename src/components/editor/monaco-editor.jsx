@@ -10,6 +10,7 @@ import { formatWithPrettier, isPrettierLanguage } from '@/lib/prettier-client';
 import { useFileChangeEffect } from '@/lib/use-file-change';
 import { resolveSaveConflict } from './save-conflict-dialog';
 import { getUnsavedBuffer, setUnsavedBuffer, dropUnsavedBuffer } from '@/lib/unsaved-buffers';
+import { tabEntry, entryForModel, hasLiveModel, isTabOpen } from './tab-models';
 import { UnsupportedFileView } from './unsupported-file-view';
 import { InlineChat } from './inline-chat';
 import { watchMonacoTheme } from '@/lib/monaco-theme';
@@ -209,6 +210,18 @@ function applyModelOptions(editor, e = {}) {
 
 const DEFAULT_EDITOR_OPTIONS = buildEditorOptions();
 
+/** Replace a model's text as one undoable edit, via the editor when it shows that model. */
+function writeToModel(editor, model, text) {
+  if (!model || model.isDisposed()) return;
+  if (editor && editor.getModel() === model) {
+    applyFormattedContent(editor, text);
+    return;
+  }
+  model.pushStackElement();
+  model.pushEditOperations([], [{ range: model.getFullModelRange(), text, forceMoveMarkers: true }], () => null);
+  model.pushStackElement();
+}
+
 function Fallback() {
   return (
     <div className="flex h-full w-full flex-col gap-2 p-4">
@@ -226,8 +239,7 @@ export default function MonacoEditor({ tab }) {
   const [error, setError] = useState(null);
   const editorRef = useRef(null);
   const monacoRef = useRef(null);
-  const originalRef = useRef('');
-  const pendingContentRef = useRef(null);
+  const loadSeqRef = useRef(0);
   // Active search-result decoration — cleared before placing a new one so
   // navigating between matches in the same file doesn't stack decorations.
   const searchDecoRef = useRef(null);
@@ -276,7 +288,7 @@ export default function MonacoEditor({ tab }) {
   const setCursor = useEditor((s) => s.setCursor);
   const saveCursorForTab = useEditor((s) => s.saveCursorForTab);
   // Subscribe so we can react when pendingNav changes while this tab is already
-  // the active (rendered) tab — in that case applyContent never fires again,
+  // the active (rendered) tab — no activation runs then,
   // so the useEffect below handles the navigation imperatively.
   const pendingNav = useEditor((s) => s.pendingNav);
 
@@ -306,44 +318,114 @@ export default function MonacoEditor({ tab }) {
     endColumn:       (nav.matchEnd   ?? nav.matchStart ?? 0) + 1,
   });
 
-  // Apply content to the editor and remove the loading overlay.
-  const applyContent = useCallback((editor, text) => {
-    const cached = getUnsavedBuffer(tab.id);
-    if (cached) {
-      originalRef.current = cached.original;
-      editor.setValue(cached.value);
-      setDirty(tab.id, true);
-    } else {
-      originalRef.current = text;
-      editor.setValue(text);
+  // Show a tab's model in the editor, restoring its view state (or its stored
+  // cursor on first open) and any pending search navigation.
+  const attachTab = useCallback((editor, entry, t, fresh) => {
+    const prev = editor.getModel();
+    if (prev !== entry.model) {
+      const prevEntry = entryForModel(prev);
+      if (prevEntry) prevEntry.viewState = editor.saveViewState();
+      editor.setModel(entry.model);
+      if (prev && !prev.isDisposed() && !entryForModel(prev)) prev.dispose();
     }
     setLoading(false);
+    setActiveEditor(editor, t);
 
     const { pendingNav, clearPendingNav } = useEditor.getState();
-    if (pendingNav?.tabId === tab.id && pendingNav.line >= 1) {
+    if (pendingNav?.tabId === t.id && pendingNav.line >= 1) {
       clearPendingNav();
       try { applySearchHighlight(editor, navToRange(pendingNav)); } catch {}
       return;
     }
 
-    // Normal cursor restoration when not navigating from search.
-    const stored = tabRef.current.lastCursor;
-    if (stored?.line >= 1) {
-      try {
-        editor.setPosition({ lineNumber: stored.line, column: stored.column });
-        editor.revealPositionInCenter({ lineNumber: stored.line, column: stored.column });
-      } catch {}
+    if (!fresh && entry.viewState) {
+      try { editor.restoreViewState(entry.viewState); } catch {}
+    } else {
+      const stored = t.lastCursor;
+      if (stored?.line >= 1) {
+        try {
+          editor.setPosition({ lineNumber: stored.line, column: stored.column });
+          editor.revealPositionInCenter({ lineNumber: stored.line, column: stored.column });
+        } catch {}
+      }
     }
     const pos = editor.getPosition();
     if (pos) setCursor(pos.lineNumber, pos.column);
-  }, [setCursor, setDirty, tab.id, applySearchHighlight]);
+  }, [setCursor, applySearchHighlight]);
 
-  // Handle the case where the target file is already the active tab.
-  // applyContent only fires on content load (remount), so if the user clicks
-  // a search result in the currently-open file we need to navigate here.
+  // Re-read a clean tab's file and swap the text in place (undo-preserving)
+  // when it changed on disk, e.g. while the tab was in the background.
+  const reloadIfClean = useCallback(async (t) => {
+    if (t.scratch || !t.path) return;
+    const entry = tabEntry(t.id);
+    const model = entry.model;
+    if (!model || model.isDisposed() || model.getValue() !== entry.original) return;
+    try {
+      const text = (await invoke('read_file_content', { path: t.path })) ?? '';
+      if (model.isDisposed() || text === entry.original || model.getValue() !== entry.original) return;
+      entry.original = text;
+      writeToModel(editorRef.current, model, text);
+      dropUnsavedBuffer(t.id);
+      setDirty(t.id, false);
+    } catch {
+      // File unreadable mid-change (delete/rename in flight) — keep the
+      // buffer as-is; the explorer/tab close flow handles removal.
+    }
+  }, [setDirty]);
+
+  // Bring the current tab into the editor: reuse its live model, or load the
+  // file (or its unsaved buffer) into a new one.
+  const activateRef = useRef(null);
+  activateRef.current = (editor, monaco) => {
+    const t = tabRef.current;
+    const seq = ++loadSeqRef.current;
+    setError(null);
+    setInlineChat(null);
+    searchDecoRef.current?.clear();
+    searchDecoRef.current = null;
+    const entry = tabEntry(t.id);
+    if (hasLiveModel(t.id)) {
+      attachTab(editor, entry, t, false);
+      reloadIfClean(t);
+      return;
+    }
+    setLoading(true);
+    const load = t.scratch || !t.path
+      ? Promise.resolve('')
+      : invoke('read_file_content', { path: t.path });
+    load
+      .then((text) => {
+        if (seq !== loadSeqRef.current || editor !== editorRef.current) return;
+        if (!hasLiveModel(t.id)) {
+          if (!isTabOpen(t.id)) return;
+          const disk = text ?? '';
+          const cached = getUnsavedBuffer(t.id);
+          entry.original = cached ? cached.original : disk;
+          entry.viewState = null;
+          entry.model = monaco.editor.createModel(cached ? cached.value : disk, t.language || 'plaintext');
+          const settings = useSettings.getState().settings?.editor ?? {};
+          entry.model.updateOptions({
+            tabSize: settings.tab_size ?? 4,
+            insertSpaces: settings.insert_spaces !== false,
+          });
+          if (cached) setDirty(t.id, true);
+          attachTab(editor, entry, t, true);
+        } else {
+          attachTab(editor, entry, t, false);
+        }
+      })
+      .catch((err) => {
+        if (seq !== loadSeqRef.current) return;
+        setError(String(err));
+        setLoading(false);
+      });
+  };
+
+  // Handle the case where the target file is already the active tab: no
+  // activation runs then, so navigate here.
   useEffect(() => {
     if (!pendingNav || pendingNav.tabId !== tab.id) return;
-    if (loading) return; // applyContent will handle it once content finishes loading
+    if (loading) return; // activation handles it once content finishes loading
     const editor = editorRef.current;
     if (!editor) return;
     useEditor.getState().clearPendingNav();
@@ -351,42 +433,13 @@ export default function MonacoEditor({ tab }) {
   }, [pendingNav, tab.id, loading, applySearchHighlight]);
 
   useEffect(() => {
-    let cancelled = false;
-    pendingContentRef.current = null;
-    setLoading(true);
-    setError(null);
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (editor && monaco) activateRef.current(editor, monaco);
+    else setError(null);
+  }, [tab.id, tab.path, tab.scratch]);
 
-    if (tab.scratch || !tab.path) {
-      if (editorRef.current) {
-        applyContent(editorRef.current, '');
-      } else {
-        originalRef.current = '';
-        pendingContentRef.current = '';
-        setLoading(false);
-      }
-      return () => {};
-    }
-
-    invoke('read_file_content', { path: tab.path })
-      .then((text) => {
-        if (cancelled) return;
-        const t = text ?? '';
-        if (editorRef.current) {
-          applyContent(editorRef.current, t);
-        } else {
-          // Editor hasn't mounted yet; save for handleMount.
-          originalRef.current = t;
-          pendingContentRef.current = t;
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(String(err));
-        setLoading(false);
-      });
-
-    return () => { cancelled = true; };
-  }, [tab.id, tab.path, tab.scratch, applyContent]);
+  useEffect(() => () => { loadSeqRef.current += 1; }, []);
 
   const handleMount = useCallback((editor, monaco) => {
     editorRef.current = editor;
@@ -403,14 +456,10 @@ export default function MonacoEditor({ tab }) {
       applyModelOptions(editor, initial);
     }
 
-    // If content arrived before the editor was ready, apply it now.
-    if (pendingContentRef.current !== null) {
-      applyContent(editor, pendingContentRef.current);
-      pendingContentRef.current = null;
-    }
+    activateRef.current(editor, monaco);
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, async () => {
-      await save();
+      await saveRef.current();
     });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyF, () => {
       editor.getAction('actions.find')?.run();
@@ -438,17 +487,26 @@ export default function MonacoEditor({ tab }) {
       setActiveInlineChat(openInlineChat);
     });
 
+    const rememberView = () => {
+      const entry = entryForModel(editor.getModel());
+      if (entry) entry.viewState = editor.saveViewState();
+    };
     editor.onDidChangeCursorPosition((e) => {
+      const id = tabRef.current.id;
+      if (editor.getModel() !== tabEntry(id).model) return;
       setCursor(e.position.lineNumber, e.position.column);
-      saveCursorForTab(tab.id, e.position.lineNumber, e.position.column);
+      saveCursorForTab(id, e.position.lineNumber, e.position.column);
+      rememberView();
     });
+    editor.onDidScrollChange(rememberView);
 
     editor.onDidDispose(() => {
+      if (editorRef.current === editor) editorRef.current = null;
       clearActiveEditor(editor);
       clearActiveSaver(stableSaver);
       clearActiveInlineChat(openInlineChat);
     });
-  }, [applyContent, setCursor, saveCursorForTab, tab.id, openInlineChat]);
+  }, [setCursor, saveCursorForTab, openInlineChat, stableSaver]);
 
   // Reactively push every editor setting to Monaco when settings change.
   // We pass the full options each time — Monaco diffs internally and only
@@ -465,28 +523,15 @@ export default function MonacoEditor({ tab }) {
   // resolved at save time via the save-conflict dialog below.
   useFileChangeEffect(
     tab.path,
-    async () => {
-      const editor = editorRef.current;
-      if (!editor || tab.scratch || !tab.path) return;
-      if (editor.getValue() !== originalRef.current) return;
-      try {
-        const text = await invoke('read_file_content', { path: tab.path });
-        const t = text ?? '';
-        if (t === originalRef.current) return;
-        originalRef.current = t;
-        applyFormattedContent(editor, t);
-        setDirty(tab.id, false);
-      } catch {
-        // File unreadable mid-change (delete/rename in flight) — keep the
-        // buffer as-is; the explorer/tab close flow handles removal.
-      }
-    },
+    () => reloadIfClean(tabRef.current),
     { enabled: !tab.scratch && !!tab.path },
   );
 
   const save = useCallback(async () => {
     const editor = editorRef.current;
-    if (!editor || !tab.path) return;
+    const entry = tabEntry(tab.id);
+    const model = entry.model;
+    if (!editor || !tab.path || !model || model.isDisposed()) return;
     // Format-on-save: prefer an external formatter (rustfmt / ruff / shfmt /
     // prettier / etc.) configured in the Formatters modal. Falling back to
     // Monaco's built-in formatDocument covers JS/TS/JSON/CSS/HTML out of the
@@ -495,9 +540,10 @@ export default function MonacoEditor({ tab }) {
     // a render-driven ref — guards against any subscription staleness where
     // a toggle-off hasn't propagated to this closure's view of settings.
     const liveSettings = useSettings.getState().settings?.editor;
+    const shown = () => editor.getModel() === model;
     if (liveSettings?.format_on_save !== false) {
       const lang = tab.language || 'plaintext';
-      const source = editor.getValue();
+      const source = model.getValue();
       let formatted = null;
 
       // Resolution order:
@@ -537,18 +583,19 @@ export default function MonacoEditor({ tab }) {
       }
 
       if (formatted !== null && formatted !== source) {
-        applyFormattedContent(editor, formatted);
-      } else if (formatted === null) {
+        writeToModel(editor, model, formatted);
+      } else if (formatted === null && shown()) {
         // No external formatter handled it — let Monaco's built-in providers
         // try (covers JSON/CSS/HTML/TS via the Monaco language workers, which
         // is useful as a fallback if Prettier loading fails for any reason).
         try { await editor.getAction('editor.action.formatDocument')?.run(); } catch {}
       }
     }
-    const value = editor.getValue();
+    if (model.isDisposed()) return;
+    const value = model.getValue();
     try {
       // Stale-buffer guard: if the file changed on disk since this buffer
-      // loaded (baseline = originalRef), don't silently overwrite the other
+      // loaded (baseline = entry.original), don't silently overwrite the other
       // writer's content — open the conflict diff and let the user merge.
       let toWrite = value;
       let disk = null;
@@ -557,7 +604,7 @@ export default function MonacoEditor({ tab }) {
       } catch {
         disk = null; // deleted/unreadable on disk — plain save recreates it
       }
-      if (disk !== null && disk !== originalRef.current && disk !== value) {
+      if (disk !== null && disk !== entry.original && disk !== value) {
         const choice = await resolveSaveConflict({
           title: `${tab.title} changed on disk`,
           path: tab.path,
@@ -567,22 +614,22 @@ export default function MonacoEditor({ tab }) {
         });
         if (!choice) return; // cancelled — buffer stays dirty, nothing written
         if (choice.action === 'take-disk') {
-          originalRef.current = disk;
-          applyFormattedContent(editor, disk);
+          entry.original = disk;
+          writeToModel(editor, model, disk);
           dropUnsavedBuffer(tab.id);
           setDirty(tab.id, false);
           return;
         }
         toWrite = choice.content ?? value;
         if (toWrite !== value) {
-          originalRef.current = toWrite;
-          applyFormattedContent(editor, toWrite);
+          entry.original = toWrite;
+          writeToModel(editor, model, toWrite);
         }
       }
       await writeTextFileScoped(tab.path, toWrite);
-      originalRef.current = toWrite;
+      entry.original = toWrite;
       dropUnsavedBuffer(tab.id);
-      setDirty(tab.id, false);
+      setDirty(tab.id, model.isDisposed() ? false : model.getValue() !== toWrite);
       toast.success(`Saved ${tab.title}`);
       try {
         await invoke('buffer_external_change', { bufferId: 0, path: tab.path });
@@ -598,13 +645,23 @@ export default function MonacoEditor({ tab }) {
 
   const handleChange = useCallback(
     (value) => {
+      const entry = entryForModel(editorRef.current?.getModel());
+      if (!entry) return;
       const v = value ?? '';
-      const dirty = v !== originalRef.current;
-      setUnsavedBuffer(tab.id, v, originalRef.current);
-      setDirty(tab.id, dirty);
+      setUnsavedBuffer(entry.tabId, v, entry.original);
+      setDirty(entry.tabId, v !== entry.original);
     },
-    [tab.id, setDirty]
+    [setDirty]
   );
+
+  // Follow a language change on the same tab (the library's `language` prop
+  // is pinned so it never retargets whichever model happens to be attached).
+  useEffect(() => {
+    const model = tabEntry(tab.id).model;
+    if (model && !model.isDisposed() && monacoRef.current) {
+      monacoRef.current.editor.setModelLanguage(model, tab.language || 'plaintext');
+    }
+  }, [tab.id, tab.language]);
 
   if (error) {
     if (/utf-?8|invalid (unicode|byte)|binary/i.test(error)) {
@@ -623,8 +680,9 @@ export default function MonacoEditor({ tab }) {
         <MonacoReact
           height="100%"
           theme="rustic-dark"
-          language={tab.language || 'plaintext'}
+          language="plaintext"
           defaultValue=""
+          keepCurrentModel
           onChange={handleChange}
           onMount={handleMount}
           options={DEFAULT_EDITOR_OPTIONS}

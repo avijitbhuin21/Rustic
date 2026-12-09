@@ -13,6 +13,7 @@
 //!   (`file_history_snapshots(message_id, task_id, sequence, tree_oid)`).
 
 pub mod accumulator;
+pub mod background;
 pub mod baseline_gate;
 pub mod shadow;
 pub mod stat_cache;

@@ -9,7 +9,7 @@ use rustic_core::syntax::SyntaxHighlighter;
 use rustic_core::workspace::Workspace;
 use rustic_db::Database;
 use rustic_terminal::TerminalManager;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
@@ -62,7 +62,16 @@ pub struct AgentState {
     /// every ToolContext so the executor can park a task on a "raise or
     /// stop" dialog instead of hard-failing on the first breach.
     pub ceiling_broker: Arc<rustic_agent::task::ceiling_broker::CeilingBroker>,
+    /// Tasks whose in-memory history was dropped to save memory; their
+    /// `messages` is empty but the DB holds the real transcript.
+    pub evicted_histories: HashSet<String>,
+    /// task_id → logical time of the task's last load / send / view.
+    pub history_last_used: HashMap<String, u64>,
+    history_clock: u64,
 }
+
+/// How many idle chat histories stay loaded in memory.
+pub const LOADED_HISTORY_KEEP: usize = 10;
 
 impl Default for AgentState {
     fn default() -> Self {
@@ -82,7 +91,80 @@ impl AgentState {
             permission_broker: Arc::new(PermissionBroker::new()),
             ask_user_broker: Arc::new(rustic_agent::task::ask_user_broker::AskUserBroker::new()),
             ceiling_broker: Arc::new(rustic_agent::task::ceiling_broker::CeilingBroker::new()),
+            evicted_histories: HashSet::new(),
+            history_last_used: HashMap::new(),
+            history_clock: 0,
         }
+    }
+
+    /// Record that `task_id`'s history was just used (loaded, sent to or viewed).
+    pub fn touch_history(&mut self, task_id: &str) {
+        self.history_clock += 1;
+        self.history_last_used
+            .insert(task_id.to_string(), self.history_clock);
+    }
+
+    /// Whether `task_id`'s history was evicted and must be reloaded before use.
+    pub fn is_history_evicted(&self, task_id: &str) -> bool {
+        self.evicted_histories.contains(task_id)
+    }
+
+    /// Mark `task_id`'s history as loaded (clears eviction) and touch it.
+    pub fn mark_history_loaded(&mut self, task_id: &str) {
+        self.evicted_histories.remove(task_id);
+        self.touch_history(task_id);
+    }
+
+    /// True when a persist of `len` messages for `task_id` must be refused:
+    /// the history is evicted and the write would replace the DB copy with nothing.
+    pub fn refuses_history_write(&self, task_id: &str, len: usize) -> bool {
+        len == 0 && self.is_history_evicted(task_id)
+    }
+
+    /// Whether `task_id`'s history may be dropped from memory now.
+    fn history_evictable(&self, task_id: &str, task: &AgentTask) -> bool {
+        !task.messages.is_empty()
+            && !rustic_agent::hub_status_is_active(rustic_agent::peer_status_str(&task.info.status))
+            && !rustic_core::workspace::project::is_hub_project(&task.info.project_id)
+            && task.info.origin_task_id.is_none()
+            && !self.permission_broker.has_pending_for_task(task_id)
+            && !self.ask_user_broker.has_pending_for_task(task_id)
+    }
+
+    /// Drop the histories of idle tasks beyond the `keep` most recently used.
+    /// Returns the evicted task ids.
+    pub fn evict_idle_histories(&mut self, keep: usize) -> Vec<String> {
+        let mut loaded: Vec<(u64, String)> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| !t.messages.is_empty())
+            .map(|(id, _)| {
+                (
+                    self.history_last_used.get(id).copied().unwrap_or(0),
+                    id.clone(),
+                )
+            })
+            .collect();
+        if loaded.len() <= keep {
+            return Vec::new();
+        }
+        loaded.sort_by(|a, b| b.0.cmp(&a.0));
+        let candidates: Vec<String> = loaded.into_iter().skip(keep).map(|(_, id)| id).collect();
+        let mut evicted = Vec::new();
+        for id in candidates {
+            let ok = self
+                .tasks
+                .get(&id)
+                .is_some_and(|t| self.history_evictable(&id, t));
+            if ok {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    t.messages = Vec::new();
+                }
+                self.evicted_histories.insert(id.clone());
+                evicted.push(id);
+            }
+        }
+        evicted
     }
 }
 

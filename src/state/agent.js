@@ -7,6 +7,7 @@ import { notifyTaskEvent, primeNotificationPermission } from '@/lib/task-notify'
 import { confirm } from '@/components/confirm-dialog';
 import { settleRunMessages } from '@/lib/settle-run';
 import { parsePartialJson } from '@/lib/partial-json';
+import { useExplorer } from '@/state/explorer';
 
 // IMPORTANT: these names must match the strings the Rust backend passes to
 // app.emit(...) in src-tauri/src/commands/agent/mod.rs (and stream_coalesce.rs).
@@ -63,6 +64,12 @@ const AGENT_EVENTS = [
   // to the receiver's transcript so a backend-originated message shows up
   // without waiting for a reload.
   'agent-peer-message',
+  // The all-projects (hub) agent started a task in a project. Payload: TaskInfo.
+  'hub-task-created',
+  // The hub agent created a project. Payload: { project_id }.
+  'hub-projects-changed',
+  // The hub agent started a CLI session. Payload: { sessionId, rowId, projectId }.
+  'hub-cli-spawned',
   // A project `.mcp.json` exists but has not been approved yet (F-10 gate).
   // Payload: { projectPath, contentHash, content }. Handler raises a toast
   // with a "Review" action that opens the Tools sheet on the MCP tab.
@@ -438,6 +445,7 @@ function isSyntheticInjection(text) {
     text.startsWith('[Todo checklist reminder') ||
     text.startsWith('[Soft turn ceiling') ||
     text.startsWith('[Goal loop') ||
+    text.startsWith('[Child task update]') ||
     text.startsWith('[Model switched after refusal') ||
     // Both terminal-notice shapes: the current backend emits
     // "SYSTEM: background terminal update —"; older transcripts contain
@@ -3505,6 +3513,20 @@ export const useAgent = create((set, get) => ({
         // would hold a one-message array until its real history is fetched.
         if (!get().messagesByTask[p.task_id]) return;
         get().appendUserMessage(p.task_id, p.text);
+      },
+      'hub-task-created': (p) => {
+        if (!p?.id || !p?.project_id) return;
+        if (!get().tasksLoadedByProject[p.project_id]) return;
+        get().upsertTaskInCache(p.project_id, { ...p, status: 'Running' });
+      },
+      'hub-projects-changed': () => {
+        useExplorer.getState().loadProjects();
+      },
+      'hub-cli-spawned': (p) => {
+        if (p?.sessionId == null || !p?.rowId) return;
+        import('@/state/external-agents').then(({ useExternalAgents }) =>
+          useExternalAgents.getState().adoptHubSession?.(p.rowId, p.sessionId, p.projectId),
+        );
       },
     'agent-goal-update': (p) => {
       const { task_id: taskId, status, condition, turns, reason } = p;

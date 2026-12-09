@@ -23,6 +23,7 @@ import {
   Workflow,
   PanelRightClose,
   FolderGit2,
+  Layers,
   FolderPlus,
   ChevronDown,
   Check,
@@ -42,7 +43,7 @@ import { useSubagentNames } from '@/lib/subagent-names';
 import { cn } from '@/lib/utils';
 import { useAgent } from '@/state/agent';
 import { useExternalAgents, selectActiveCliSession } from '@/state/external-agents';
-import { useExplorer } from '@/state/explorer';
+import { useExplorer, isHubProject } from '@/state/explorer';
 import { useLayout } from '@/state/layout';
 import { ChatTurn, ChatImageGalleryProvider, TurnScrollContext, TURN_CHUNK_ATTR } from './chat-turn';
 import { CostIndicator } from './cost-indicator';
@@ -131,8 +132,11 @@ function ProjectHeaderPicker() {
   const projects = useExplorer((s) => s.projects);
   const setExplorerProject = useExplorer((s) => s.setActiveProject);
   const addProject = useExplorer((s) => s.addProject);
+  const hubProject = useExplorer((s) => s.hubProject);
   const activeProject = useAgent((s) => s.activeProject);
-  const label = activeProject?.name || 'No project';
+  const isHub = !!hubProject && activeProject?.id === hubProject.id;
+  const label = isHub ? 'All projects' : activeProject?.name || 'No project';
+  const TriggerIcon = isHub ? Layers : FolderGit2;
   const [open, setOpen] = useState(false);
 
   return (
@@ -143,12 +147,28 @@ function ProjectHeaderPicker() {
           aria-label="Project"
           className="flex h-7 max-w-[220px] items-center gap-1.5 rounded-md px-2 text-xs font-medium text-foreground transition-colors hover:bg-muted"
         >
-          <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
+          <TriggerIcon className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="truncate">{label}</span>
           <ChevronDown className="size-3 shrink-0 opacity-60" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-[220px]">
+        {hubProject && (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                setExplorerProject(hubProject.id);
+                setOpen(false);
+              }}
+              className="flex items-center gap-2"
+            >
+              <Layers className="size-3.5 text-muted-foreground" />
+              <span className="flex-1 truncate">All projects</span>
+              {activeProject?.id === hubProject.id && <Check className="size-3.5 text-primary" />}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        )}
         <DropdownMenuLabel className="text-[10px] uppercase tracking-wide text-muted-foreground">
           Working in
         </DropdownMenuLabel>
@@ -764,7 +784,12 @@ export function ChatView() {
         style={{ paddingRight: IS_WEB ? undefined : 138 }}
       >
         <ProjectHeaderPicker />
-        {messages.length > 0 && cost && <CostIndicator cost={cost} />}
+        {messages.length > 0 && cost && (
+          <CostIndicator
+            cost={cost}
+            hubTaskId={isHubProject(activeProject?.id) ? activeTaskId : null}
+          />
+        )}
         <div className="ml-auto flex items-center gap-1">
           <Tooltip>
             <TooltipTrigger asChild>

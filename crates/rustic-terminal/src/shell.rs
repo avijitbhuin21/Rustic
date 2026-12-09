@@ -349,6 +349,18 @@ impl TerminalManager {
         crate::pty::read_tail(&session.output_buffer, 16 * 1024).contains(&marker)
     }
 
+    /// True while an agent command's end marker is expected but hasn't
+    /// arrived yet. Read-only: completion clears the expectation.
+    pub fn expected_end_pending(&self, id: SessionId) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return false;
+        };
+        let Some(marker) = session.expected_end.lock().ok().and_then(|g| g.clone()) else {
+            return false;
+        };
+        !crate::pty::read_tail(&session.output_buffer, 16 * 1024).contains(&marker)
+    }
+
     /// When an agent command is in flight on this session, returns the instant
     /// it was sent. `None` if idle, unknown, or not an agent session.
     pub fn command_in_flight_since(&self, id: SessionId) -> Option<std::time::Instant> {
@@ -555,6 +567,10 @@ mod expected_end_tests {
         m.mark_command_in_flight(id).expect("mark");
         m.set_expected_end(id, "__RSTC_E_77_");
         assert!(!m.expected_end_seen(id));
+        assert!(
+            m.expected_end_pending(id),
+            "marker expected, not yet printed"
+        );
         m.write_session(id, b" printf '\\137\\137RSTC_E_%s_%d\\n' 77 0\r")
             .expect("write");
         let start = Instant::now();
@@ -562,6 +578,10 @@ mod expected_end_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(m.expected_end_seen(id), "end marker never seen");
+        assert!(
+            !m.expected_end_pending(id),
+            "seen marker is no longer pending"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(2),
             "{:?}",

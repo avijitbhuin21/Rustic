@@ -781,26 +781,41 @@ function matchInjectedCapsule(text) {
 // backend stamps `PEER_MESSAGE_PREFIX` (rustic-agent task/peer_broker.rs) on the
 // body — keep this prefix in sync with that constant.
 const PEER_MESSAGE_PREFIX = 'PEER AGENT MESSAGE';
+// Hub (all-projects agent) traffic — keep in sync with rustic-agent
+// task/hub_broker.rs MANAGER_MESSAGE_PREFIX / HUB_CHILD_UPDATE_PREFIX.
+const MANAGER_MESSAGE_PREFIX = 'MANAGER MESSAGE';
+const HUB_CHILD_UPDATE_PREFIX = '[Child task update]';
 
 function parsePeerMessage(text) {
-  if (!text || !text.startsWith(PEER_MESSAGE_PREFIX)) return null;
-  const title = (text.match(/from concurrent task "([^"]*)"/) || [])[1] || 'another task';
+  if (!text) return null;
+  if (text.startsWith(HUB_CHILD_UPDATE_PREFIX)) {
+    return {
+      kind: 'Child tasks',
+      title: 'Update from tasks you started',
+      taskId: '',
+      body: text.slice(HUB_CHILD_UPDATE_PREFIX.length).trim(),
+    };
+  }
+  const manager = text.startsWith(MANAGER_MESSAGE_PREFIX);
+  if (!manager && !text.startsWith(PEER_MESSAGE_PREFIX)) return null;
+  const titleRe = manager ? /from the all-projects agent "([^"]*)"/ : /from concurrent task "([^"]*)"/;
+  const title = (text.match(titleRe) || [])[1] || (manager ? 'All projects' : 'another task');
   const taskId = (text.match(/"[^"]*" \(([^)]*)\)/) || [])[1] || '';
   const split = text.indexOf('\n\n');
   const body = split === -1 ? '' : text.slice(split + 2).trim();
-  return { title, taskId, body };
+  return { kind: manager ? 'From All projects' : 'Peer agent', title, taskId, body };
 }
 
 // Peer messages are neither user input nor assistant output, so they get their
 // own card: distinct tinted background plus the sending task's identity, so it
 // is never mistaken for something the user typed.
-function PeerMessageCard({ title, taskId, body, actions }) {
+function PeerMessageCard({ kind = 'Peer agent', title, taskId, body, actions }) {
   return (
     <div className="rounded-md border border-primary/30 bg-primary/5 px-3 py-2 backdrop-blur-sm">
       <div className="mb-1.5 flex items-center gap-2">
         <Users className="size-3.5 shrink-0 text-primary" />
         <span className="text-[10px] font-semibold uppercase tracking-wide text-primary">
-          Peer agent
+          {kind}
         </span>
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={taskId}>
           {title}
@@ -922,6 +937,7 @@ function ChatTurnInner({ turn, toolResults, taskId, projectRoot }) {
               />
             ) : peerMessage ? (
               <PeerMessageCard
+                kind={peerMessage.kind}
                 title={peerMessage.title}
                 taskId={peerMessage.taskId}
                 body={peerMessage.body}
@@ -1015,6 +1031,31 @@ function ChatTurnInner({ turn, toolResults, taskId, projectRoot }) {
   );
 }
 
+/** An ask_user call: its tool row (stopped once the run is gone unanswered) plus the transcript card. */
+function AskUserToolRow({ block, result, timestamp, messageId }) {
+  const running = useAgent((s) => s._isTaskRunning(s.activeTaskId));
+  const hasResult = result?.output !== undefined && result?.output !== null;
+  return (
+    <>
+      <ToolCallCard
+        name={block.name}
+        input={block.input}
+        output={result?.output}
+        isError={result?.is_error}
+        interrupted={!!block.interrupted || (!hasResult && !running)}
+        timestamp={timestamp}
+      />
+      <AskUserFromTranscript
+        messageId={messageId}
+        input={block.input}
+        output={result?.output}
+        isError={result?.is_error}
+        interrupted={!!block.interrupted}
+      />
+    </>
+  );
+}
+
 /** One assistant block of a turn: text, thinking, tool call, image or question. */
 function TurnBlock({ entry, isLast, result }) {
   const { block, streaming, timestamp } = entry;
@@ -1033,25 +1074,7 @@ function TurnBlock({ entry, isLast, result }) {
     );
   }
   if (block.type === 'tool_use' && block.name === 'ask_user') {
-    return (
-      <>
-        <ToolCallCard
-          name={block.name}
-          input={block.input}
-          output={result?.output}
-          isError={result?.is_error}
-          interrupted={!!block.interrupted}
-          timestamp={timestamp}
-        />
-        <AskUserFromTranscript
-          messageId={entry.messageId}
-          input={block.input}
-          output={result?.output}
-          isError={result?.is_error}
-          interrupted={!!block.interrupted}
-        />
-      </>
-    );
+    return <AskUserToolRow block={block} result={result} timestamp={timestamp} messageId={entry.messageId} />;
   }
   if (block.type === 'tool_use') {
     return (

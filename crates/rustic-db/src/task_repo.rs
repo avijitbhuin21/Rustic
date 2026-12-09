@@ -8,7 +8,7 @@ const TASK_COLUMNS: &str =
     "id, project_id, title, status, provider_type, model, created_at, updated_at, \
      total_input_tokens, total_output_tokens, total_cache_read_tokens, estimated_cost_usd, turn_count, \
      harness_session_id, cost_json, thinking_tier, pinned, goal, \
-     goal_turns, goal_status, goal_reason";
+     goal_turns, goal_status, goal_reason, origin_task_id";
 
 /// `TASK_COLUMNS` for reads: `updated_at` is the later of the task's own stamp
 /// and its newest sub-agent record, so sub-agent activity counts as activity in
@@ -22,7 +22,7 @@ const TASK_SELECT: &str =
               tasks.updated_at) AS updated_at, \
      total_input_tokens, total_output_tokens, total_cache_read_tokens, estimated_cost_usd, turn_count, \
      harness_session_id, cost_json, thinking_tier, pinned, goal, \
-     goal_turns, goal_status, goal_reason";
+     goal_turns, goal_status, goal_reason, origin_task_id";
 
 fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -47,6 +47,7 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         goal_turns: row.get(18)?,
         goal_status: row.get(19)?,
         goal_reason: row.get(20)?,
+        origin_task_id: row.get(21)?,
     })
 }
 
@@ -55,7 +56,7 @@ impl Database {
         self.conn().execute(
             &format!(
                 "INSERT OR IGNORE INTO tasks ({TASK_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
             ),
             params![
                 task.id, task.project_id, task.title, task.status,
@@ -63,10 +64,49 @@ impl Database {
                 task.total_input_tokens, task.total_output_tokens, task.total_cache_read_tokens,
                 task.estimated_cost_usd, task.turn_count, task.harness_session_id, task.cost_json,
                 task.thinking_tier, task.pinned, task.goal,
-                task.goal_turns, task.goal_status, task.goal_reason
+                task.goal_turns, task.goal_status, task.goal_reason, task.origin_task_id
             ],
         )?;
         Ok(())
+    }
+
+    /// Tasks a hub task spawned, newest first.
+    pub fn list_child_tasks(&self, origin_task_id: &str) -> Result<Vec<TaskRow>> {
+        let mut stmt = self.conn().prepare_cached(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE origin_task_id = ?1 ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![origin_task_id], row_to_task)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Hub-spawned tasks left marked as working by a previous session, i.e.
+    /// cut off by an app restart. Read before the stale-status reset runs.
+    pub fn list_interrupted_child_tasks(&self) -> Result<Vec<TaskRow>> {
+        let mut stmt = self.conn().prepare_cached(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE origin_task_id IS NOT NULL \
+             AND status IN ('Running', 'Waiting', 'Preparing')"
+        ))?;
+        let rows = stmt.query_map([], row_to_task)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Total estimated cost and count of the tasks a hub task spawned.
+    pub fn hub_children_cost(&self, origin_task_id: &str) -> Result<(f64, i64)> {
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0), COUNT(*) FROM tasks WHERE origin_task_id = ?1",
+        )?;
+        Ok(stmt.query_row(params![origin_task_id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
+    /// Newest task `updated_at` per project id.
+    pub fn project_last_activity(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT project_id, MAX(updated_at) FROM tasks GROUP BY project_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Persist the harness CLI's reported session id so a future reopen can
@@ -673,6 +713,7 @@ mod tests {
             goal_turns: 0,
             goal_status: None,
             goal_reason: None,
+            origin_task_id: None,
         })
         .expect("task");
         db

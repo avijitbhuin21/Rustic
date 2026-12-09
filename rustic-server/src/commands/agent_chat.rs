@@ -93,6 +93,12 @@ pub async fn dispatch(
         "get_subagent_records" => get_subagent_records(ctx, args),
         "get_subagent_replay" => get_subagent_replay(ctx, args),
         "abort_task" => abort_task(ctx, args),
+        "get_hub_children_cost" => {
+            let id = args["hubTaskId"].as_str().unwrap_or_default().to_string();
+            rustic_app::hub::children_cost(ctx.state(), &id)
+                .map_err(ApiError::from)
+                .and_then(ok)
+        }
         "respond_to_permission" => respond_to_permission(ctx, args),
         "respond_to_ask_user" => respond_to_ask_user(ctx, args),
         "queue_mid_run_message" => queue_mid_run_message(ctx, args),
@@ -530,6 +536,7 @@ async fn create_task(ctx: &ServerContext, args: &Value) -> Result<Value, ApiErro
             goal_turns: 0,
             goal_status: None,
             goal_reason: None,
+            origin_task_id: None,
         };
 
         let permissions = if let Some(ref perm_str) = project_defaults.permission_level {
@@ -644,6 +651,12 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
             .root_path
             .clone()
     };
+    let is_hub_task = rustic_app::hub::is_hub_project(&task_project_id);
+    let hub_read_roots = if is_hub_task {
+        rustic_app::hub::broker::other_project_roots(state)
+    } else {
+        Vec::new()
+    };
 
     let t_fh = std::time::Instant::now();
 
@@ -707,21 +720,22 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
         user_message_index,
     } = prep;
 
+    // Turns run on the long-lived agent runtime, so they share one pooled client.
     let provider: Arc<dyn AiProvider> = if provider_type_str == "Claude" {
-        Arc::new(ClaudeProvider::new())
+        Arc::new(ClaudeProvider::shared())
     } else if provider_type_str == "OpenAi" {
-        Arc::new(OpenAiProvider::new())
+        Arc::new(OpenAiProvider::shared())
     } else if provider_type_str == "Gemini" {
-        Arc::new(GeminiProvider::new())
+        Arc::new(GeminiProvider::shared())
     } else if provider_type_str == "Compatible"
         || provider_type_str.starts_with("Compatible:")
         || provider_type_str == "OpenRouter"
     {
-        Arc::new(CompatibleProvider::new(provider_type_str.clone()))
+        Arc::new(CompatibleProvider::shared(provider_type_str.clone()))
     } else if provider_type_str == "FreeBuff" {
         Arc::new(FreeBuffProvider::new())
     } else {
-        Arc::new(ClaudeProvider::new())
+        Arc::new(ClaudeProvider::shared())
     };
 
     let task_id_clone = task_id.clone();
@@ -948,6 +962,10 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                     // Copied before the lock is taken: see `sync_history_if_current`.
                     let snapshot = msgs.to_vec();
                     if let Ok(mut agent) = persist_agent_arc.lock() {
+                        if agent.refuses_history_write(&persist_task_id, msgs.len()) {
+                            tracing::error!(target: "rustic::persist", task = %persist_task_id, "refused persist: empty history over an evicted transcript");
+                            return;
+                        }
                         if rustic_app::host_ops::agent_history::sync_history_if_current(
                             &mut agent,
                             &persist_task_id,
@@ -1034,6 +1052,7 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                         daily_cost_ceiling_cents: Some(cents),
                         max_concurrent_subagents: ai_config.budget.max_concurrent_subagents,
                         soft_turn_limit: ai_config.budget.soft_turn_limit,
+                        max_hub_children: ai_config.budget.max_hub_children,
                     })
                 }
                 None => rustic_agent::budget::Budget::new(&ai_config.budget),
@@ -1092,6 +1111,10 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                 peer_agents: Some(Arc::new(
                     crate::commands::agent_peers::ServerPeerAgents::new(ctx_thread.clone()),
                 ) as Arc<dyn rustic_agent::PeerAgents>),
+                hub_agents: is_hub_task
+                    .then(|| crate::commands::agent_hub::ServerHubHost::agents(ctx_thread.clone())),
+                extra_read_roots: Arc::new(hub_read_roots.clone()),
+                hub_write_targets: Arc::default(),
                 is_plan_mode: task_is_plan_mode,
                 budget: turn_budget,
                 ask_user_broker: ask_user_broker.clone(),
@@ -1235,10 +1258,12 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                                 tracing::info!(task = %task_id, op = %operation, "github autopilot: auto-denying permission request");
                                 broker.respond_with_decision(&request_id, rustic_agent::NativePermissionDecision::Deny);
                             } else {
+                                crate::commands::agent_hub::wake_supervising_hubs(&ctx_events, &task_id);
                                 ctx_events.emit("agent-permission-request", AgentPermissionRequestEvent { task_id, request_id, operation, description, preview });
                             }
                         }
                         TaskEvent::AskUserRequest { task_id, request_id, questions } => {
+                            crate::commands::agent_hub::wake_supervising_hubs(&ctx_events, &task_id);
                             ctx_events.emit("agent-ask-user-request", serde_json::json!({
                                 "task_id": task_id,
                                 "request_id": request_id,
@@ -1546,6 +1571,10 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
             // the newer run re-persists at every stable point.
             let snapshot = messages.clone();
             let superseded = match agent_arc.lock() {
+                Ok(agent) if agent.refuses_history_write(&task_id_clone, messages.len()) => {
+                    tracing::error!(target: "rustic::send_message", task = %task_id_clone, "refused end-of-turn writeback: empty history over an evicted transcript");
+                    true
+                }
                 Ok(mut agent) => rustic_app::host_ops::agent_history::sync_history_if_current(
                     &mut agent,
                     &task_id_clone,
@@ -1630,6 +1659,11 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                     Ok(()) => {
                         if !subagent_registry.active_for_task(&task_id_clone).is_empty()
                             || subagent_registry.has_pending(&task_id_clone)
+                            || (is_hub_task
+                                && rustic_app::hub::broker::needs_watch(
+                                    ctx_thread.state(),
+                                    &task_id_clone,
+                                ))
                         {
                             TaskStatus::WaitingOnSubagents
                         } else {
@@ -1699,11 +1733,31 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
             // Park watcher: auto-resumes the task when a child completes,
             // fails, or escalates (see watch_subagents_and_resume).
             if final_status == TaskStatus::WaitingOnSubagents {
-                tokio::spawn(watch_subagents_and_resume(
-                    ctx_thread.clone(),
-                    task_id_clone.clone(),
-                ));
+                if is_hub_task
+                    && subagent_registry.active_for_task(&task_id_clone).is_empty()
+                    && !subagent_registry.has_pending(&task_id_clone)
+                {
+                    tokio::spawn(crate::commands::agent_hub::watch_hub_children_and_resume(
+                        ctx_thread.clone(),
+                        task_id_clone.clone(),
+                    ));
+                } else {
+                    tokio::spawn(watch_subagents_and_resume(
+                        ctx_thread.clone(),
+                        task_id_clone.clone(),
+                    ));
+                }
             }
+
+            // A task the all-projects agent started (or messaged) stopped
+            // working: wake that hub, like a finished sub-agent wakes its parent.
+            if is_hub_task {
+                rustic_app::hub::broker::finish_hub_turn(&task_id_clone);
+            }
+            if !stale_run && final_status != TaskStatus::WaitingOnSubagents {
+                crate::commands::agent_hub::wake_supervising_hubs(&ctx_thread, &task_id_clone);
+            }
+            rustic_app::host_ops::tasks::evict_idle_histories(ctx_thread.state());
         });
     });
 
@@ -1720,20 +1774,29 @@ async fn watch_subagents_and_resume(ctx: ServerContext, task_id: String) {
     // Claim check: only act if the task is still parked. A user message may
     // have resumed it already — its executor drains pending events itself.
     let still_waiting = {
-        let mut agent = ctx.state().agent.lock_safe();
-        match agent.tasks.get_mut(&task_id) {
-            Some(t) if t.info.status == TaskStatus::WaitingOnSubagents => {
-                if event.is_none() {
-                    t.info.status = TaskStatus::Completed;
-                }
-                true
-            }
-            _ => false,
-        }
+        let agent = ctx.state().agent.lock_safe();
+        matches!(agent.tasks.get(&task_id), Some(t) if t.info.status == TaskStatus::WaitingOnSubagents)
+    };
+    // A hub's child-task changes wait while it is parked on its own sub-agents
+    // and ride along on this resume (user decision: no separate wake).
+    let child_update = if still_waiting {
+        rustic_app::hub::broker::take_child_update(ctx.state(), &task_id)
+    } else {
+        None
     };
 
     let Some(event) = event else {
+        if let Some(update) = child_update {
+            resume_parked_with(ctx, task_id, update).await;
+            return;
+        }
         if still_waiting {
+            {
+                let mut agent = ctx.state().agent.lock_safe();
+                if let Some(t) = agent.tasks.get_mut(&task_id) {
+                    t.info.status = TaskStatus::Completed;
+                }
+            }
             if let Ok(db) = ctx.state().db.lock() {
                 let _ = db.update_task_status(&task_id, "Completed");
             }
@@ -1767,11 +1830,15 @@ async fn watch_subagents_and_resume(ctx: ServerContext, task_id: String) {
         .iter()
         .map(|a| a.agent_id.clone())
         .collect();
-    let injection = events
+    let mut injection = events
         .iter()
         .map(|e| e.format_injection(&still_running))
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(update) = child_update {
+        injection.push_str("\n\n");
+        injection.push_str(&update);
+    }
 
     tracing::info!(
         target: "rustic::subagent_resume",
@@ -1779,7 +1846,11 @@ async fn watch_subagents_and_resume(ctx: ServerContext, task_id: String) {
         events = events.len(),
         "auto-resuming task parked on sub-agents"
     );
+    resume_parked_with(ctx, task_id, injection).await;
+}
 
+/// Resumes a parked task with `injection` as its next message; marks it Failed if that fails.
+async fn resume_parked_with(ctx: ServerContext, task_id: String, injection: String) {
     let args = serde_json::json!({ "taskId": task_id, "message": injection });
     // `send_message`'s future is not `Send` (std guards across awaits), so
     // drive it to completion on a dedicated thread instead of awaiting here.
@@ -1857,6 +1928,21 @@ fn build_turn_prep(
     resume_tool_result: &Option<String>,
 ) -> Result<TurnPrep, ApiError> {
     let state = ctx.state();
+    let hub_roster: Option<(String, Option<String>)> = {
+        let pid = state
+            .agent
+            .lock_safe()
+            .tasks
+            .get(task_id)
+            .map(|t| t.info.project_id.clone());
+        pid.filter(|p| rustic_app::hub::is_hub_project(p)).map(|_| {
+            (
+                rustic_app::hub::broker::roster_lines(state),
+                rustic_app::hub::broker::interrupted_note(task_id),
+            )
+        })
+    };
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state, task_id);
     let mut agent = state.agent.lock_safe();
 
     let max_tokens = agent.ai_config.max_tokens;
@@ -2019,10 +2105,11 @@ fn build_turn_prep(
             cost_json: None,
             thinking_tier: None,
             pinned: false,
-            goal: None,
+            goal: task.info.goal.clone(),
             goal_turns: 0,
             goal_status: None,
             goal_reason: None,
+            origin_task_id: task.info.origin_task_id.clone(),
         })
         .map_err(|e| format!("Failed to persist task: {}", e))?;
     }
@@ -2272,6 +2359,15 @@ fn build_turn_prep(
             rustic_agent::issue_reporting_addendum()
         )
     };
+    let system_prompt = if let Some((roster, interrupted)) = hub_roster {
+        format!(
+            "{}{}",
+            system_prompt,
+            rustic_agent::hub_addendum(&roster, interrupted.as_deref())
+        )
+    } else {
+        system_prompt
+    };
 
     let thinking_budget_val = thinking_budget.unwrap_or_else(|| {
         let user_override = provider_entry.custom_thinking_budget;
@@ -2324,11 +2420,7 @@ fn build_turn_prep(
     };
 
     let tool_config_snapshot = agent.tool_config.clone();
-    let mcp_backs_web_search = matches!(
-        tool_config_snapshot.web_search.backend,
-        rustic_agent::WebSearchBackend::Mcp
-    );
-    let web_search_for_provider = tool_config_snapshot.web_search.enabled && !mcp_backs_web_search;
+    let web_search_for_provider = tool_config_snapshot.web_search.native_allowed();
     let web_fetch_for_provider = tool_config_snapshot.web_fetch.enabled;
 
     let model_caps = agent.ai_config.capabilities_for(&task_model);
@@ -2572,6 +2664,7 @@ struct TruncateArg {
 fn truncate_task_messages(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
     let a: TruncateArg = crate::api::parse(args)?;
     let state = ctx.state();
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state, &a.task_id);
     {
         let mut agent = state
             .agent
@@ -2612,6 +2705,7 @@ struct RepairOutcome {
 fn repair_task_history(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
     let a: RepairArg = crate::api::parse(args)?;
     let state = ctx.state();
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state, &a.task_id);
 
     if a.flatten {
         let restarted = {
@@ -3017,7 +3111,7 @@ fn get_subagent_replay(ctx: &ServerContext, args: &Value) -> Result<Value, ApiEr
         .map_err(|e| e.to_string())?)
 }
 
-fn abort_task(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
+pub(crate) fn abort_task(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
     let a: TaskIdArg = crate::api::parse(args)?;
     let task_id = a.task_id;
     // Children no longer share the parent run's cancel token; signal them
@@ -3329,6 +3423,7 @@ fn switch_model(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
     let provider_type = a.provider_type;
     let model = a.model;
     let state = ctx.state();
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state, &task_id);
 
     let mut agent = state.agent.lock_safe();
     let task = agent

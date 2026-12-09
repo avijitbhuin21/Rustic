@@ -227,6 +227,18 @@ function EmptyState() {
   );
 }
 
+const CODE_FREE_KINDS = new Set([
+  'markdown', 'image', 'pdf', 'svg', 'mermaid', 'html', 'video', 'audio', 'docx', 'xlsx',
+  'notebook', 'hex', 'decoded-image', 'font', 'archive', 'sqlite', 'pptx', 'model3d', 'diff',
+  'unsupported',
+]);
+
+/** Whether a tab renders in the shared Monaco code editor (kept mounted across code tabs). */
+function isCodeView(tab) {
+  if (TOGGLEABLE_PREVIEW_KINDS.has(tab.kind) && (tab.viewMode ?? 'edit') === 'edit') return true;
+  return !CODE_FREE_KINDS.has(tab.kind);
+}
+
 function ActiveView({ tab }) {
   // Toggleable text-backed previews (markdown/svg/html) default to the Monaco
   // editor and only render their preview when the user flips viewMode.
@@ -370,7 +382,7 @@ export default function EditorPane({ groupId }) {
           active ? (
             <div className="absolute inset-0">
               <Suspense fallback={<PaneFallback />}>
-                <ActiveView key={active.id} tab={active} />
+                <ActiveView key={isCodeView(active) ? 'code' : active.id} tab={active} />
               </Suspense>
             </div>
           ) : (

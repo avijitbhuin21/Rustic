@@ -20,6 +20,7 @@ pub mod external_agents;
 pub mod film_preview;
 pub mod github_download;
 pub mod host_ops;
+pub mod hub;
 pub mod meta_sync;
 pub mod notebook_kernel;
 pub mod path_scope;

@@ -335,6 +335,29 @@ fn watch_antigravity(
     }
 }
 
+/// Called with each session row id that gained activity rows in a drain pass
+/// (the all-projects agent uses it to wake on a CLI child's turn end).
+type ActivityObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn activity_observer() -> &'static Mutex<Option<ActivityObserver>> {
+    static O: std::sync::OnceLock<Mutex<Option<ActivityObserver>>> = std::sync::OnceLock::new();
+    O.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the process-wide activity observer (replaces any earlier one).
+pub fn set_activity_observer(f: ActivityObserver) {
+    *activity_observer().lock_safe() = Some(f);
+}
+
+/// Run the observer for `row_id` as if its hooks had reported activity
+/// (used when Rustic itself notices a state change, e.g. a trust prompt).
+pub fn notify_activity(row_id: &str) {
+    let observer = activity_observer().lock_safe().clone();
+    if let Some(observe) = observer {
+        observe(row_id);
+    }
+}
+
 /// Launch the process-wide spool drain loop, once.
 ///
 /// One long-lived loop (rather than one per spawn) means a hook that fires long
@@ -363,6 +386,14 @@ fn ensure_drain_thread(
                 ACTIVITY_EVENT,
                 serde_json::json!({ "sessionRowId": row_id }),
             );
+        }
+        if !outcome.activity_sessions.is_empty() {
+            let observer = activity_observer().lock_safe().clone();
+            if let Some(observe) = observer {
+                for row_id in &outcome.activity_sessions {
+                    observe(row_id);
+                }
+            }
         }
     });
 }
@@ -486,6 +517,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             last_active_at: None,
+            origin_task_id: None,
         }
     }
 

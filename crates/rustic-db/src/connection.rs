@@ -116,6 +116,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "030_task_goal_progress",
         include_str!("migrations/030_task_goal_progress.sql"),
     ),
+    (
+        "031_hub_origin",
+        include_str!("migrations/031_hub_origin.sql"),
+    ),
 ];
 
 pub struct Database {

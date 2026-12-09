@@ -39,6 +39,13 @@
   color: var(--foreground);
 }
 
+/* The docx editor mounts its own id-less sonner <Toaster>. sonner's store is a
+   module singleton shared with the app, so every Rustic toast showed twice
+   while a .docx tab was open. Its own toasts still reach the app's Toaster. */
+.rustic-docx-host [data-sonner-toaster] {
+  display: none !important;
+}
+
 /* ── Chrome colours (toolbar, menus, dialogs, sidebars) ────────────── */
 body .ep-root {
   --doc-surface: var(--docx-popover);

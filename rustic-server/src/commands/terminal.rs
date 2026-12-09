@@ -136,6 +136,7 @@ pub(crate) fn spawn_output_reader(
 /// queue a pty-exit notification for the owning agent task (if any), and tell
 /// the UI to drop the row.
 fn finalize_session_exit(ctx: &ServerContext, session_id: u64) {
+    rustic_agent::file_history::background::on_session_closed(session_id);
     let state = ctx.state();
     let snapshot = match state.terminal_manager.lock() {
         Ok(mut manager) => manager.take_for_exit(session_id, 4 * 1024),
@@ -181,6 +182,7 @@ fn finalize_session_exit(ctx: &ServerContext, session_id: u64) {
 /// marker, queue a CommandFinished notice for the owning task, and wake the
 /// task if it is idle.
 fn on_agent_command_finished(ctx: &ServerContext, session_id: u64) {
+    rustic_agent::file_history::background::on_command_finished(session_id);
     let state = ctx.state();
     let snapshot = {
         let manager = match state.terminal_manager.lock() {
@@ -380,6 +382,22 @@ pub(crate) fn spawn_session_monitor(
                         .ok()
                         .and_then(|m| m.command_busy(session_id))
                         .or(has_children);
+                    // On Windows an MSYS (Git Bash) command's process is
+                    // re-parented to an exited fork stub, so the tree looks
+                    // idle while it runs. A sentinel command still waiting
+                    // for its end marker is busy, whatever the tree says.
+                    let marker_pending = cfg!(windows)
+                        && ctx
+                            .state()
+                            .terminal_manager
+                            .lock()
+                            .map(|m| m.expected_end_pending(session_id))
+                            .unwrap_or(false);
+                    let (has_children, cmd_busy) = if marker_pending {
+                        (Some(true), Some(true))
+                    } else {
+                        (has_children, cmd_busy)
+                    };
                     let bg = cmd_marker.is_none()
                         && cmd_busy == Some(false)
                         && has_children == Some(true);
@@ -605,6 +623,7 @@ fn close_terminal(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> 
         session_id: u64,
     }
     let a: A = parse(args)?;
+    rustic_agent::file_history::background::on_session_closed(a.session_id);
     {
         let mut manager = ctx.state().terminal_manager.lock_safe();
         manager.destroy_session(a.session_id);

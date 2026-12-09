@@ -297,6 +297,13 @@ pub fn run() {
                     );
                 }
                 drop(watcher);
+                crate::commands::agent::hub::install_cli_observer(app.handle().clone());
+                rustic_app::hub::broker::note_interrupted_children(&state, &app_data_dir);
+                rustic_app::hub::ensure_hub_project(
+                    &state,
+                    &app_data_dir,
+                    std::sync::Arc::new(crate::transport::TauriEmitter::new(app.handle().clone())),
+                );
                 tracing::info!(target: "rustic::timing", projects = projects.len(), elapsed_ms = t_watch.elapsed().as_millis() as u64, "startup: project watchers registered");
 
                 let project_roots: Vec<String> = projects
@@ -566,6 +573,7 @@ pub fn run() {
             commands::agent::cancel_mid_run_message,
             commands::agent::respond_to_ceiling_breach,
             commands::agent::set_budget_settings,
+            commands::agent::get_hub_children_cost,
             commands::agent::get_budget_settings,
             commands::agent::set_condense_threshold,
             commands::agent::set_auto_report_issues,

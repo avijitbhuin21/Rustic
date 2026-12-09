@@ -2,6 +2,28 @@
 // dialog auto-shows it once when the running app version matches.
 export const CHANGELOG = [
   {
+    version: '0.8.8',
+    date: 'December 2026',
+    entries: [
+      { tag: 'new', text: '"All projects" in the project picker opens a chat above every project. It can read any project, make small edits directly (recorded in an "Edits by All projects" chat in that project, where you can review and revert them), start tasks in projects, including Claude Code, Codex and Antigravity sessions, and is woken when they finish or need you.' },
+      { tag: 'improved', text: 'Code editor: switching tabs keeps each file\'s undo history, cursor, scroll and folding.' },
+      { tag: 'improved', text: 'Files a long-running agent command writes after it moves to the background are now part of that chat\'s changes when the command finishes on its own. Your own saves in the meantime are never counted.' },
+      { tag: 'improved', text: 'Device pairing uses a commit-then-reveal code, so someone in the middle of the connection can no longer force matching codes. Both devices must be on this version to pair.' },
+      { tag: 'improved', text: 'Self-hosted server: port previews in path mode run sandboxed by default, so a previewed app can no longer call Rustic as you. Mark a port as trusted in the browser panel if the app needs cookies or storage.' },
+      { tag: 'improved', text: 'Lower memory use in long sessions (idle chats are unloaded and reloaded when opened), faster turns with many images, and reused connections to the model provider.' },
+      { tag: 'fixed', text: 'Go to File (Ctrl/Cmd+P) and the command palette open again; they crashed the window.' },
+      { tag: 'fixed', text: 'Windows (Git Bash): an agent command that runs longer than about 20 seconds is no longer reported as finished (with no output) while it is still running, and its terminal is no longer closed as idle mid-command.' },
+      { tag: 'fixed', text: 'Windows (Git Bash): `read_terminal_output` no longer shows Rustic\'s end marker after an output line that fills the whole width.' },
+      { tag: 'improved', text: 'Self-hosting: docker-compose.yml sets RUSTIC_TRUSTED_PROXIES for the bundled Caddy. If you publish the server port directly instead, remove it, or anyone can bypass the login rate limit.' },
+      { tag: 'improved', text: 'All projects: the hub also watches the sub-agents of the tasks it started. It is woken when one fails or asks a question, sees which sub-agents ran in each finished task\'s report, and can read, message or stop a task\'s sub-agent (`check_task`, `message_task` and `stop_task` with `subagent_id`).' },
+      { tag: 'fixed', text: 'All projects: a task that finishes while the hub is waiting on its own sub-agents is now reported when they return, even if they return with nothing to say.' },
+      { tag: 'fixed', text: 'All projects: an Antigravity session started without hooks is reported as finished only when its input prompt is back, not when its screen is quiet during a long think.' },
+      { tag: 'fixed', text: 'A goal set with /goal on a new chat is kept after its first message.' },
+      { tag: 'fixed', text: 'After a restart, an unanswered question card from an earlier run is marked stopped instead of running.' },
+      { tag: 'fixed', text: 'Security updates: serde_json 1.0.157 and calamine 0.39 (crafted spreadsheets could crash the reader).' },
+    ],
+  },
+  {
     version: '0.8.7',
     date: 'December 2026',
     entries: [

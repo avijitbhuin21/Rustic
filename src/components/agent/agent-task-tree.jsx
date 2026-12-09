@@ -4,6 +4,7 @@ import { isTauriAvailable as isTauri } from '@/lib/platform';
 import {
   ChevronRight,
   FolderGit2,
+  Layers,
   Plus,
   Loader2,
   MessageSquare,
@@ -22,7 +23,8 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { Skeleton } from '@/components/ui/skeleton';
-import { useExplorer } from '@/state/explorer';
+import { useExplorer, isHubProject } from '@/state/explorer';
+import { openHubParent } from '@/lib/hub-nav';
 import { useAgent } from '@/state/agent';
 import { useExternalAgents } from '@/state/external-agents';
 import { useTerminal } from '@/state/terminal';
@@ -182,6 +184,20 @@ function TaskRow({
           {task.title || `Task ${String(task.id ?? '').slice(0, 6)}`}
         </span>
       )}
+      {task.origin_task_id && !renaming && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openHubParent(task.origin_task_id);
+          }}
+          title="Started by the all-projects agent: open that chat"
+          className="flex shrink-0 items-center gap-0.5 rounded px-1 text-[10px] text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+        >
+          <Layers className="size-2.5" />
+          All
+        </button>
+      )}
       {!multiSelect && !renaming && relative && (
         <span className="ml-auto shrink-0 select-none text-[10px] tabular-nums text-muted-foreground/70 group-hover/task:hidden touch-hidden">
           {relative}
@@ -245,6 +261,7 @@ function ProjectNode({ project, onSelectTask, multiSelect, selectedMap, onToggle
   const removeProject = useExplorer((s) => s.removeProject);
 
   const { setNodeRef, style: sortableStyle, dragHandleProps } = useProjectSortable(project.id);
+  const isHub = isHubProject(project.id);
 
   // Lazy fetch on first expand. Projects are collapsed by default, so tasks
   // load the first time the user expands a project.
@@ -405,12 +422,12 @@ function ProjectNode({ project, onSelectTask, multiSelect, selectedMap, onToggle
         onClick={() => toggle(project.id)}
         className="group/project sticky top-0 z-10 flex h-7 cursor-pointer items-center gap-1 border-b border-border/60 bg-muted/60 px-2 text-[11px] font-semibold uppercase tracking-wide text-foreground/90 backdrop-blur hover:bg-muted/80"
       >
-        <ProjectDragHandle dragHandleProps={dragHandleProps} />
+        {!isHub && <ProjectDragHandle dragHandleProps={dragHandleProps} />}
         <ChevronRight
           className="size-3 shrink-0 transition-transform duration-200 ease-in-out"
           style={{ transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
         />
-        <FolderGit2 className="size-3 shrink-0" />
+        {isHub ? <Layers className="size-3 shrink-0" /> : <FolderGit2 className="size-3 shrink-0" />}
         <span className="min-w-0 flex-1 truncate">{project.name}</span>
         {runningCount > 0 && (
           <span
@@ -428,7 +445,7 @@ function ProjectNode({ project, onSelectTask, multiSelect, selectedMap, onToggle
               items={[
                 { label: 'New Task', icon: Plus, onSelect: () => handleCreate() },
                 { label: 'Open Terminal', icon: Terminal, onSelect: () => handleOpenTerminal() },
-                { label: 'Remove Project', icon: X, onSelect: () => handleRemove(), destructive: true },
+                ...(isHub ? [] : [{ label: 'Remove Project', icon: X, onSelect: () => handleRemove(), destructive: true }]),
               ]}
             />
           </>
@@ -452,13 +469,15 @@ function ProjectNode({ project, onSelectTask, multiSelect, selectedMap, onToggle
               project={project}
               className="opacity-0 group-hover/project:opacity-100"
             />
-            <button
-              onClick={handleRemove}
-              title="Remove project from workspace"
-              className="flex size-5 items-center justify-center rounded opacity-0 transition-opacity hover:bg-destructive/20 hover:text-destructive group-hover/project:opacity-100"
-            >
-              <X className="size-3" />
-            </button>
+            {!isHub && (
+              <button
+                onClick={handleRemove}
+                title="Remove project from workspace"
+                className="flex size-5 items-center justify-center rounded opacity-0 transition-opacity hover:bg-destructive/20 hover:text-destructive group-hover/project:opacity-100"
+              >
+                <X className="size-3" />
+              </button>
+            )}
           </>
         )}
       </div>
@@ -533,6 +552,7 @@ const EMPTY_TASKS = [];
 
 export function AgentTaskTree({ onTaskSelected } = {}) {
   const projects = useExplorer((s) => s.projects);
+  const hubProject = useExplorer((s) => s.hubProject);
   const loading = useExplorer((s) => s.loading);
   const error = useExplorer((s) => s.error);
   const loadProjects = useExplorer((s) => s.loadProjects);
@@ -754,6 +774,18 @@ export function AgentTaskTree({ onTaskSelected } = {}) {
             <span>No projects added yet.</span>
             <AddProjectButton />
           </div>
+        )}
+        {hubProject && (
+          <SortableProjectList projects={[hubProject]}>
+            <ProjectNode
+              key={hubProject.id}
+              project={hubProject}
+              onSelectTask={handleSelectTask}
+              multiSelect={multiSelect}
+              selectedMap={selected}
+              onToggleSelect={toggleTaskSelected}
+            />
+          </SortableProjectList>
         )}
         <SortableProjectList projects={projects}>
           {projects.map((p) => (

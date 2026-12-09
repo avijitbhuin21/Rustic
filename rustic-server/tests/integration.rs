@@ -183,7 +183,15 @@ fn login_then_call_api() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(body_json(resp).await, serde_json::json!([]));
+        // A fresh install holds only the Rustic-Agent hub project.
+        let ids: Vec<String> = body_json(resp)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(ids, vec!["__rustic_agent__".to_string()]);
     });
 }
 
@@ -670,6 +678,179 @@ fn mcp_list_returns_before_servers_connect_and_pushes_their_status() {
     drop(shared);
     drop(rt);
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// Spawn a tiny HTTP server on a free loopback port that answers every request
+/// with an HTML body echoing its path; returns the port.
+fn spawn_echo_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = format!("<html>path={path}</html>");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nReferrer-Policy: unsafe-url\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+    port
+}
+
+/// Path-mode previews: untrusted ports redirect page loads to a sandboxed
+/// `/pv/<token>/<port>/` twin whose token opens only that port; trusted ports
+/// keep the plain `/proxy/<port>/` behaviour; `Origin: null` can't reach the API.
+#[test]
+fn path_mode_preview_is_sandboxed_unless_trusted() {
+    run("pw", |app| async move {
+        let token = login_token(&app, "pw").await;
+        let port = spawn_echo_server();
+        let other_port = spawn_echo_server();
+        let send = |r: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(r).await.unwrap() }
+        };
+        let nav = |path: String| {
+            req("GET", &path)
+                .header("host", "rustic.test")
+                .header("authorization", format!("Bearer {token}"))
+                .header("sec-fetch-mode", "navigate")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Untrusted: a page navigation is redirected to the sandboxed twin.
+        let redirect = send(nav(format!("/proxy/{port}/app/index.html?x=1"))).await;
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        let location = redirect.headers()["location"].to_str().unwrap().to_string();
+        assert!(location.starts_with("/pv/"), "{location}");
+        assert!(
+            location.ends_with(&format!("/{port}/app/index.html?x=1")),
+            "{location}"
+        );
+        let pv_token = location.split('/').nth(2).unwrap().to_string();
+
+        let info = api_call(
+            &app,
+            &token,
+            "preview_info",
+            serde_json::json!({ "port": port }),
+        )
+        .await;
+        let info = body_json(info).await;
+        assert_eq!(info["trusted"], false);
+        assert_eq!(info["base"], format!("/pv/{pv_token}/{port}/"));
+
+        // The sandboxed twin: no cookie, Origin: null, token only.
+        let anon = |path: String| {
+            req("GET", &path)
+                .header("host", "rustic.test")
+                .header("origin", "null")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let page = send(anon(format!("/pv/{pv_token}/{port}/app/index.html"))).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let csps: Vec<String> = page
+            .headers()
+            .get_all("content-security-policy")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            csps.iter().any(|c| c.starts_with("sandbox allow-scripts")),
+            "{csps:?}"
+        );
+        assert!(csps.iter().all(|c| !c.contains("allow-same-origin")));
+        assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+        let body = to_bytes(page.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "<html>path=/app/index.html</html>"
+        );
+
+        // Wrong token, or the token used for another port: refused.
+        let bad = send(anon(format!("/pv/{}/{port}/", "0".repeat(32)))).await;
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        let other = send(anon(format!("/pv/{pv_token}/{other_port}/"))).await;
+        assert_eq!(other.status(), StatusCode::FORBIDDEN);
+
+        // The token is no credential for the API, and `Origin: null` is refused there.
+        let api = send(
+            req("POST", "/api/list_projects")
+                .header("host", "rustic.test")
+                .header("origin", "null")
+                .header("content-type", "application/json")
+                .header("cookie", format!("rustic_session={pv_token}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(api.status(), StatusCode::FORBIDDEN);
+        let api_nested = send(anon(format!(
+            "/pv/{pv_token}/{port}/../../api/list_projects"
+        )))
+        .await;
+        let nested_body = to_bytes(api_nested.into_body(), 1 << 20).await.unwrap();
+        assert!(!String::from_utf8_lossy(&nested_body).contains("\"id\""));
+        let null_with_bearer = send(
+            req("POST", "/api/list_projects")
+                .header("host", "rustic.test")
+                .header("origin", "null")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(null_with_bearer.status(), StatusCode::FORBIDDEN);
+
+        // Trusted: today's behaviour, no redirect and no sandbox.
+        let set = api_call(
+            &app,
+            &token,
+            "set_preview_trusted",
+            serde_json::json!({ "port": port, "trusted": true }),
+        )
+        .await;
+        assert_eq!(set.status(), StatusCode::OK);
+        let trusted = send(nav(format!("/proxy/{port}/app/"))).await;
+        assert_eq!(trusted.status(), StatusCode::OK);
+        assert!(trusted.headers().get("content-security-policy").is_none());
+        assert_eq!(trusted.headers()["referrer-policy"], "unsafe-url");
+        let listed =
+            body_json(api_call(&app, &token, "preview_trusted_ports", serde_json::json!({})).await)
+                .await;
+        assert_eq!(listed, serde_json::json!([port]));
+
+        // Logging out (generation bump) revokes outstanding preview links.
+        api_call(
+            &app,
+            &token,
+            "set_preview_trusted",
+            serde_json::json!({ "port": port, "trusted": false }),
+        )
+        .await;
+        let out = send(with_peer(
+            req("POST", "/logout")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await;
+        assert_eq!(out.status(), StatusCode::OK);
+        let revoked = send(anon(format!("/pv/{pv_token}/{port}/"))).await;
+        assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+    });
 }
 
 /// POST an authed API command and return the response.

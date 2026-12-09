@@ -22,6 +22,9 @@ pub struct ExternalAgentSessionRow {
     pub created_at: String,
     pub updated_at: String,
     pub last_active_at: Option<String>,
+    /// All-projects (hub) task that started this session (migration 031).
+    #[serde(default)]
+    pub origin_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +89,9 @@ pub struct TaskRow {
     /// The reason that came with `goal_status`.
     #[serde(default)]
     pub goal_reason: Option<String>,
+    /// Hub task that spawned this task (migration 031); NULL when user-started.
+    #[serde(default)]
+    pub origin_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -172,6 +172,38 @@ export function normalizeSeparators(p, reference) {
   return p;
 }
 
+/** Parent directory of an absolute path, or null at the filesystem root. */
+export function parentDir(p) {
+  const trimmed = String(p || '').replace(/[\\/]+$/, '');
+  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (i <= 0) return null;
+  const parent = trimmed.slice(0, i);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
+/**
+ * Absolute paths a relative `rel` may refer to, in priority order: under each
+ * root, under a root whose folder name `rel` starts with (`Rustic/src/a.js`),
+ * then under each root's parent (sibling projects such as `Lattice/PLAN.md`).
+ */
+export function relativeCandidates(rel, roots) {
+  const out = [];
+  const add = (p) => { if (p && !out.includes(p)) out.push(p); };
+  const segs = rel.replace(/^\.[\\/]/, '').split(/[\\/]+/).filter(Boolean);
+  for (const r of roots) add(joinPath(r, rel));
+  if (segs.length > 1 && !rel.startsWith('..')) {
+    for (const r of roots) {
+      const name = r.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (name && name.toLowerCase() === segs[0].toLowerCase()) add(joinPath(r, segs.slice(1).join('/')));
+    }
+    for (const r of roots) {
+      const parent = parentDir(r);
+      if (parent) add(joinPath(parent, rel));
+    }
+  }
+  return out;
+}
+
 // #endregion pure
 
 // ── Roots ───────────────────────────────────────────────────────────────────
@@ -263,7 +295,7 @@ export async function openFileLink(target, { baseDir = null } = {}) {
     ? [joinPath(null, path)]
     : path.startsWith('~')
       ? []
-      : roots.map((r) => joinPath(r, path)).filter(Boolean);
+      : relativeCandidates(path, roots);
 
   let sawDir = false;
   for (const abs of candidates) {
@@ -277,7 +309,7 @@ export async function openFileLink(target, { baseDir = null } = {}) {
     const rel = path.replace(/^~[\\/]/, '');
     for (const r of roots) {
       const matches = await suffixMatches(rel, r);
-      if (matches.length === 1) { openResolved(normalizeSeparators(matches[0], r), line, col); return; }
+      if (matches.length === 1) { openResolved(joinPath(r, matches[0]), line, col); return; }
       if (matches.length > 1) { openFilePalette(rel.replace(/\\/g, '/')); return; }
     }
   }

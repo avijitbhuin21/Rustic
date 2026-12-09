@@ -79,6 +79,7 @@ pub fn build_router(shared: Arc<Shared>) -> Router {
         // authenticate its upgrade request without putting the session token
         // in the URL.
         .route("/api/ws_ticket", post(ws_ticket_handler))
+        .route("/api/preview_info", post(preview_info_handler))
         .route("/api/:command", post(api_handler))
         .route("/api/upload_stream", post(upload_stream_handler))
         // Cloud sync: whole-environment push/pull (see rustic_app::cloud_sync).
@@ -148,6 +149,12 @@ pub fn build_router(shared: Arc<Shared>) -> Router {
         // requests carry `Origin: null`. The unguessable session id (minted by the
         // authed `film_open` command) is the credential.
         .route("/film/:id/*path", get(film_handler))
+        // Sandboxed path-mode previews. Outside both gates for the same reason
+        // as film view: the page runs on an opaque origin (no cookie, `Origin:
+        // null`). The per-port HMAC token in the path is the credential and
+        // opens only that port (see `proxy::sandboxed`).
+        .route("/pv/:token/:port", any(proxy::pv_root))
+        .route("/pv/:token/:port/*path", any(proxy::pv_with_path))
         .layer(from_fn_with_state(shared.clone(), host_proxy_middleware))
         .layer(from_fn_with_state(shared.clone(), loopback_host_middleware))
         .with_state(shared)
@@ -243,6 +250,9 @@ fn allowed_origins() -> &'static Vec<String> {
 /// Same-origin (Origin authority == Host header, any scheme) or allow-listed.
 fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
     let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    if origin == "null" {
+        return false;
+    }
     if let Some(host) = host {
         let host = host.trim().to_ascii_lowercase();
         let same = origin
@@ -680,6 +690,31 @@ fn urldecode(s: &str) -> String {
 /// `POST /api/ws_ticket` — mint a single-use, short-TTL WebSocket-auth ticket
 /// bound to the current session generation. Sits inside the protected router,
 /// so the caller must already hold a valid session credential.
+/// `POST /api/preview_info {port}` — whether a path-mode preview port is trusted
+/// and the base path its dev server should use (sandboxed `/pv/...` or `/proxy/...`).
+async fn preview_info_handler(
+    State(shared): State<Arc<Shared>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let port = body
+        .and_then(|Json(v)| v.get("port").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok());
+    let Some(port) = port else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "port is required" })),
+        )
+            .into_response();
+    };
+    let trusted = proxy::trusted_ports(&shared.ctx.state).contains(&port);
+    let base = if trusted {
+        format!("/proxy/{port}/")
+    } else {
+        format!("{}/", proxy::sandboxed_prefix(&shared, port))
+    };
+    Json(json!({ "port": port, "trusted": trusted, "base": base })).into_response()
+}
+
 async fn ws_ticket_handler(State(shared): State<Arc<Shared>>) -> Response {
     let gen = shared
         .ctx

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { useBrowser } from '@/state/browser';
 import { useTunnels } from '@/state/tunnels';
 import { tabExternalUrl } from '@/lib/proxy-url';
+import { PathPreviewList } from '@/components/preview/path-preview-list';
 
 // Web-only: the embedded VM browser picker. Lists open Chromium tabs and lets
 // the user open the window or spawn a new tab, plus any live public tunnels.
@@ -82,6 +83,7 @@ export function BrowserPicker({ onClose, fullscreen = false }) {
         <Plus className="size-3.5 shrink-0" />
         New tab
       </Button>
+      <PathPreviewList tabs={running ? tabs : []} />
       <TunnelList />
     </div>
   );

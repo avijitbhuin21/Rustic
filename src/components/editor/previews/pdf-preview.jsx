@@ -33,6 +33,8 @@ import { cn } from '@/lib/utils';
 import { MOD_LABEL } from '@/lib/platform';
 import './pdf-preview.css';
 
+const PDF_TEXT_SPAN_SELECTOR = '.rustic-pdf-textlayer span:not([role="img"])';
+
 // PDFs up to this size load whole (fast, and save keeps the bytes); larger
 // ones stream through pdf.js range requests.
 const SMALL_PDF_BYTES = 16 * 1024 * 1024;
@@ -882,10 +884,12 @@ export default function PdfPreview({ tab }) {
     padding: 0,
     minScale: 0.01,
     maxScale: 200,
-    // With the objects tool, a drag that starts on an object moves it; anywhere
-    // else it pans as usual.
+    // A drag that starts on a text span selects text; anywhere else (images,
+    // margins, gaps between lines) pans. With the objects tool, a drag that
+    // starts on an object moves it.
     canPan: (e) =>
       !textSelect &&
+      !e?.target?.closest?.(PDF_TEXT_SPAN_SELECTOR) &&
       (!editMode ||
         tool === 'select' ||
         (tool === 'objects' && !e?.target?.closest?.('[data-pdf-object],[data-pdf-object-editor]'))),
@@ -1256,7 +1260,7 @@ export default function PdfPreview({ tab }) {
           size="icon-xs"
           variant={textSelect ? 'default' : 'ghost'}
           onClick={() => setTextSelect((v) => !v)}
-          title={textSelect ? 'Text selection on — drag selects text' : 'Select text (drag pans otherwise)'}
+          title={textSelect ? 'Select anywhere on: every drag selects text' : 'Select anywhere (drag on text already selects; elsewhere it pans)'}
           aria-label="Toggle text selection"
         >
           <TextCursor />

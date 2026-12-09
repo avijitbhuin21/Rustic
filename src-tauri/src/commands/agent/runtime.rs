@@ -431,6 +431,7 @@ pub fn switch_model(
     provider_type: String,
     model: String,
 ) -> Result<(), String> {
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state.inner(), &task_id);
     let mut agent = state.agent.lock_safe();
     let task = agent
         .tasks

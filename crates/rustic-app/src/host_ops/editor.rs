@@ -405,7 +405,12 @@ pub fn save_file(state: &AppState, buffer_id: u64, force: Option<bool>) -> Resul
     if !force.unwrap_or(false) && buffer.external_change_detected() {
         return Err("EXTERNAL_CHANGE_DETECTED".to_string());
     }
-    buffer.save().map_err(|e| e.to_string())
+    buffer.save().map_err(|e| e.to_string())?;
+    if let Some(path) = buffer.file_path.clone() {
+        drop(buffers);
+        rustic_agent::file_history::FileHistory::note_user_save(&path);
+    }
+    Ok(())
 }
 
 /// Re-stat the file backing this buffer and report whether it changed on disk.

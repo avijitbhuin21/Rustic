@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronRight, FolderGit2, Terminal, X, FilePlus, FolderPlus, Cloud, CloudUpload, CloudDownload } from 'lucide-react';
+import { ChevronRight, FolderGit2, Layers, Terminal, X, FilePlus, FolderPlus, Cloud, CloudUpload, CloudDownload } from 'lucide-react';
 import { useProjectSortable, ProjectDragHandle } from '@/components/shell/sortable-projects';
 import { FileTree } from './file-tree';
-import { useExplorer } from '@/state/explorer';
+import { useExplorer, isHubProject } from '@/state/explorer';
 import { useTerminal } from '@/state/terminal';
 import { useEditor } from '@/state/editor';
 import {
@@ -28,6 +28,7 @@ import { openRowMenu } from '@/lib/open-row-menu';
 import { MoreHorizontal } from 'lucide-react';
 
 export function ProjectSection({ project, onOpenFile }) {
+  const isHub = isHubProject(project.id);
   const side = usePanelSide();
   const coarse = useCoarsePointer();
   const headerLongPress = useLongPress({ enabled: coarse });
@@ -190,14 +191,18 @@ export function ProjectSection({ project, onOpenFile }) {
           </ContextMenuSub>
         </>
       )}
-      <ContextMenuSeparator />
-      <ContextMenuItem
-        variant="destructive"
-        onSelect={() => handleRemove({ stopPropagation: () => {} })}
-      >
-        <X className="size-3.5" />
-        Remove from Workspace
-      </ContextMenuItem>
+      {!isHub && (
+        <>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            variant="destructive"
+            onSelect={() => handleRemove({ stopPropagation: () => {} })}
+          >
+            <X className="size-3.5" />
+            Remove from Workspace
+          </ContextMenuItem>
+        </>
+      )}
     </>
   );
 
@@ -287,12 +292,12 @@ export function ProjectSection({ project, onOpenFile }) {
           >
             {/* Drag handle — dragging only starts from here so clicking the header
                 still toggles the project and the action buttons keep working. */}
-            <ProjectDragHandle dragHandleProps={dragHandleProps} />
+            {!isHub && <ProjectDragHandle dragHandleProps={dragHandleProps} />}
             <ChevronRight
               className="size-3 shrink-0 transition-transform duration-200 ease-in-out"
               style={{ transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
             />
-            <FolderGit2 className="size-3 shrink-0" />
+            {isHub ? <Layers className="size-3 shrink-0" /> : <FolderGit2 className="size-3 shrink-0" />}
             <span className="min-w-0 flex-1 truncate">{project.name}</span>
             {coarse ? (
               <button
@@ -333,13 +338,15 @@ export function ProjectSection({ project, onOpenFile }) {
               >
                 <Terminal className="size-3" />
               </button>
-              <button
-                onClick={handleRemove}
-                title="Remove project from workspace"
-                className="flex size-5 items-center justify-center rounded hover:bg-destructive/20 hover:text-destructive"
-              >
-                <X className="size-3" />
-              </button>
+              {!isHub && (
+                <button
+                  onClick={handleRemove}
+                  title="Remove project from workspace"
+                  className="flex size-5 items-center justify-center rounded hover:bg-destructive/20 hover:text-destructive"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
               </div>
             )}
           </div>

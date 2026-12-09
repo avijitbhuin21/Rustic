@@ -655,10 +655,14 @@ async fn add_mcp_server(params: Value, context: &ToolContext) -> Result<ToolOutp
         move || -> anyhow::Result<(String, std::result::Result<Vec<crate::provider::ToolDef>, String>)> {
             match scope {
                 McpScope::User => {
-                    mgr_clone
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .add_pool_server(&name_for_block, &entry)?;
+                    {
+                        let mut m = mgr_clone.lock().unwrap_or_else(|p| p.into_inner());
+                        m.add_pool_server(&name_for_block, &entry)?;
+                        // Tracker #38: an earlier project-scope uninstall left the
+                        // name on this project's disabled list, so the new pool
+                        // server connected but never routed here.
+                        m.enable_pool_server_in_project(&root, &name_for_block)?;
+                    }
                     let id = format!("user-{}", name_for_block);
                     let connect = crate::mcp::McpManager::retest_server(&mgr_clone, &id)
                         .map_err(|e| e.to_string());
@@ -717,10 +721,44 @@ async fn add_mcp_server(params: Value, context: &ToolContext) -> Result<ToolOutp
 
     match connect {
         Ok(tools) => {
+            let active_here = {
+                let (mgr, root, name) = (
+                    std::sync::Arc::clone(mgr),
+                    context.project_root.clone(),
+                    name.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    mgr.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .effective_config_for_project(&root, &name)
+                        .is_some()
+                })
+                .await
+                .unwrap_or(false)
+            };
+            let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+            if !active_here {
+                let body = json!({
+                    "installed": true,
+                    "server_id": id,
+                    "scope": scope_str,
+                    "connected": true,
+                    "active_in_this_project": false,
+                    "tool_count": tool_names.len(),
+                    "tools": tool_names,
+                    "note": "Server saved and connected, but it is NOT active in this project, \
+                             so its tools cannot be called here yet. Ask the user to enable it \
+                             for this project in Settings → MCP (or approve the project's \
+                             pending .mcp.json changes there).",
+                });
+                return Ok(ToolOutput::text(
+                    serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()),
+                    true,
+                ));
+            }
             // Surface the new tools through the deferred table so tool_search
             // can load their schemas this very turn; the full provider tool
             // list picks them up on the next turn's reassembly.
-            let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
             if let Ok(mut table) = context.deferred_tools.lock() {
                 for t in tools {
                     if !table.iter().any(|d| d.name == t.name) {
@@ -733,6 +771,7 @@ async fn add_mcp_server(params: Value, context: &ToolContext) -> Result<ToolOutp
                 "server_id": id,
                 "scope": scope_str,
                 "connected": true,
+                "active_in_this_project": true,
                 "tool_count": tool_names.len(),
                 "tools": tool_names,
                 "note": "Server saved and connected. Load any tool's schema with \

@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Coins } from 'lucide-react';
 import {
   Dialog,
@@ -80,8 +81,17 @@ function ModelRow({ entry }) {
 // breakdown on click. Backend emits TaskCost which is cumulative across all
 // turns in the active task, so all numbers below are lifetime totals for the
 // conversation — not per-turn.
-export function CostIndicator({ cost, className }) {
+export function CostIndicator({ cost, hubTaskId, className }) {
   const [open, setOpen] = useState(false);
+  const [children, setChildren] = useState(null);
+  useEffect(() => {
+    if (!open || !hubTaskId) return;
+    let live = true;
+    invoke('get_hub_children_cost', { hubTaskId })
+      .then((c) => live && setChildren(c))
+      .catch(() => {});
+    return () => { live = false; };
+  }, [open, hubTaskId]);
   const input = cost?.total_input_tokens ?? 0;
   const output = cost?.total_output_tokens ?? 0;
   const cacheRead = cost?.total_cache_read_tokens ?? 0;
@@ -161,6 +171,13 @@ export function CostIndicator({ cost, className }) {
           )}
           {subagentCost > 0 && (
             <BreakdownRow label="Sub-agents" cost={subagentCost} />
+          )}
+          {children && Number(children.count) > 0 && (
+            <BreakdownRow
+              label={`Child tasks (${children.count}, billed in their chats)`}
+              cost={Number(children.total_usd) || 0}
+              dim
+            />
           )}
 
           {byModel.length > 0 && (

@@ -38,11 +38,7 @@ pub async fn root(
     ws: Option<WebSocketUpgrade>,
     req: Request<Body>,
 ) -> Response {
-    if let Err(denied) = ensure_port_allowed(&shared, port).await {
-        return denied;
-    }
-    let target = stripped_target(&req, port);
-    forward(port, target, ws, req).await
+    path_mode(&shared, port, ws, req).await
 }
 
 /// `ANY /proxy/:port/*path` — path mode, loopback service sub-path.
@@ -52,11 +48,179 @@ pub async fn with_path(
     ws: Option<WebSocketUpgrade>,
     req: Request<Body>,
 ) -> Response {
-    if let Err(denied) = ensure_port_allowed(&shared, port).await {
+    path_mode(&shared, port, ws, req).await
+}
+
+/// Authed path-mode tunnel. A trusted port is forwarded as-is. An untrusted
+/// port's page navigations are redirected to its sandboxed `/pv/<token>/<port>/`
+/// twin; anything else still gets the sandbox headers.
+async fn path_mode(
+    shared: &Shared,
+    port: u16,
+    ws: Option<WebSocketUpgrade>,
+    req: Request<Body>,
+) -> Response {
+    if let Err(denied) = ensure_port_allowed(shared, port).await {
         return denied;
     }
-    let target = stripped_target(&req, port);
-    forward(port, target, ws, req).await
+    let prefix = format!("/proxy/{port}");
+    let target = stripped_target(&req, &prefix);
+    if is_trusted_port(shared, port) {
+        return forward(port, target, ws, req, &prefix, false).await;
+    }
+    if ws.is_none() && is_navigation(&req) {
+        let location = format!("{}{target}", sandboxed_prefix(shared, port));
+        let mut resp = StatusCode::FOUND.into_response();
+        if let Ok(v) = HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(header::LOCATION, v);
+        }
+        resp.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return resp;
+    }
+    forward(port, target, ws, req, &prefix, true).await
+}
+
+/// `ANY /pv/:token/:port` — sandboxed path-mode preview root.
+pub async fn pv_root(
+    State(shared): State<Arc<Shared>>,
+    AxumPath((token, port)): AxumPath<(String, u16)>,
+    ws: Option<WebSocketUpgrade>,
+    req: Request<Body>,
+) -> Response {
+    sandboxed(&shared, &token, port, ws, req).await
+}
+
+/// `ANY /pv/:token/:port/*path` — sandboxed path-mode preview sub-path.
+pub async fn pv_with_path(
+    State(shared): State<Arc<Shared>>,
+    AxumPath((token, port, _path)): AxumPath<(String, u16, String)>,
+    ws: Option<WebSocketUpgrade>,
+    req: Request<Body>,
+) -> Response {
+    sandboxed(&shared, &token, port, ws, req).await
+}
+
+/// Unauthenticated sandboxed tunnel: the per-port token in the URL is the only
+/// credential, and it opens nothing but that one port.
+async fn sandboxed(
+    shared: &Shared,
+    token: &str,
+    port: u16,
+    ws: Option<WebSocketUpgrade>,
+    req: Request<Body>,
+) -> Response {
+    use subtle::ConstantTimeEq;
+    let expected = preview_token(shared, port);
+    if expected.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() != 1 {
+        return (StatusCode::FORBIDDEN, "invalid or expired preview link").into_response();
+    }
+    if let Err(denied) = ensure_port_allowed(shared, port).await {
+        return denied;
+    }
+    let prefix = format!("/pv/{token}/{port}");
+    let target = stripped_target(&req, &prefix);
+    forward(port, target, ws, req, &prefix, true).await
+}
+
+/// Settings key holding the JSON array of ports trusted to run unsandboxed.
+const TRUSTED_PORTS_KEY: &str = "preview_trusted_ports";
+
+/// Ports the user marked as trusted path-mode previews.
+pub fn trusted_ports(state: &rustic_app::state::AppState) -> Vec<u16> {
+    use rustic_app::sync_ext::MutexExt;
+    state
+        .db
+        .lock_safe()
+        .get_setting(TRUSTED_PORTS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str::<Vec<u16>>(&j).ok())
+        .unwrap_or_default()
+}
+
+/// Mark or unmark `port` as a trusted (unsandboxed) path-mode preview.
+pub fn set_trusted_port(
+    state: &rustic_app::state::AppState,
+    port: u16,
+    trusted: bool,
+) -> Result<Vec<u16>, String> {
+    use rustic_app::sync_ext::MutexExt;
+    let mut ports = trusted_ports(state);
+    ports.retain(|p| *p != port);
+    if trusted {
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    let json = serde_json::to_string(&ports).map_err(|e| e.to_string())?;
+    state
+        .db
+        .lock_safe()
+        .set_setting(TRUSTED_PORTS_KEY, &json)
+        .map_err(|e| e.to_string())?;
+    Ok(ports)
+}
+
+/// Whether `port` is trusted to run unsandboxed on the IDE's origin.
+fn is_trusted_port(shared: &Shared, port: u16) -> bool {
+    trusted_ports(&shared.ctx.state).contains(&port)
+}
+
+/// Per-port preview credential: HMAC over the session secret, the live session
+/// generation (so logout / power-off revoke it) and the port.
+#[allow(clippy::expect_used)] // HMAC accepts keys of any length
+pub fn preview_token(shared: &Shared, port: u16) -> String {
+    use hmac::{Hmac, Mac};
+    let gen = shared
+        .ctx
+        .session_gen
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&shared.config.session_secret)
+        .expect("HMAC accepts any key length");
+    mac.update(format!("rustic-preview.{gen}.{port}").as_bytes());
+    hex::encode(&mac.finalize().into_bytes()[..16])
+}
+
+/// `/pv/<token>/<port>`: the sandboxed base path of a port's preview.
+pub fn sandboxed_prefix(shared: &Shared, port: u16) -> String {
+    format!("/pv/{}/{port}", preview_token(shared, port))
+}
+
+/// A GET/HEAD that loads a document (top-level page or frame).
+fn is_navigation(req: &Request<Body>) -> bool {
+    if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
+        return false;
+    }
+    let get = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_ascii_lowercase)
+    };
+    match get("sec-fetch-mode") {
+        Some(mode) => mode == "navigate" || mode == "nested-navigate",
+        None => get("accept").is_some_and(|a| a.contains("text/html")),
+    }
+}
+
+/// CSP sandbox for untrusted previews: scripts run, but on an opaque origin
+/// (no IDE cookie, `Origin: null`, which the API rejects).
+const SANDBOX_CSP: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads";
+
+/// Add the sandbox policy (as its own CSP header, so any upstream policy still
+/// applies and can only tighten it) and force `Referrer-Policy: no-referrer`.
+fn apply_sandbox(headers: &mut HeaderMap) {
+    headers.append(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SANDBOX_CSP),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
 }
 
 /// SSRF guard for the port tunnel (defense-in-depth on top of auth): a
@@ -149,15 +313,15 @@ pub async fn forward_host(shared: &Shared, port: u16, req: Request<Body>) -> Res
         }
     }
 
-    http_proxy(port, &target, req, false).await
+    http_proxy(port, &target, req, None).await
 }
 
-/// Path-mode target: strip the `/proxy/<port>` prefix off the raw request URI
-/// (raw, not the decoded wildcard param, to preserve exact percent-encoding).
-fn stripped_target(req: &Request<Body>, port: u16) -> String {
-    let prefix = format!("/proxy/{port}");
+/// Path-mode target: strip the tunnel prefix (`/proxy/<port>` or
+/// `/pv/<token>/<port>`) off the raw request URI (raw, not the decoded
+/// wildcard param, to preserve exact percent-encoding).
+fn stripped_target(req: &Request<Body>, prefix: &str) -> String {
     let path = req.uri().path();
-    let rest = path.strip_prefix(&prefix).unwrap_or("/");
+    let rest = path.strip_prefix(prefix).unwrap_or("/");
     let rest = if rest.is_empty() { "/" } else { rest };
     match req.uri().query() {
         Some(q) => format!("{rest}?{q}"),
@@ -186,17 +350,23 @@ fn wants_websocket(headers: &HeaderMap) -> bool {
     has(header::UPGRADE, "websocket") && has(header::CONNECTION, "upgrade")
 }
 
-/// Path-mode dispatch: WebSocket upgrade (HMR) or plain HTTP.
+/// Path-mode dispatch: WebSocket upgrade (HMR) or plain HTTP under `prefix`.
 async fn forward(
     port: u16,
     target: String,
     ws: Option<WebSocketUpgrade>,
     req: Request<Body>,
+    prefix: &str,
+    sandbox: bool,
 ) -> Response {
     if let Some(upgrade) = ws {
         return do_ws(upgrade, req.headers(), port, &target);
     }
-    http_proxy(port, &target, req, true).await
+    let mut resp = http_proxy(port, &target, req, Some(prefix)).await;
+    if sandbox {
+        apply_sandbox(resp.headers_mut());
+    }
+    resp
 }
 
 /// Accept the client WebSocket and pump frames both ways to the loopback
@@ -231,8 +401,9 @@ fn proxy_client() -> &'static reqwest::Client {
 }
 
 /// Forward a plain HTTP request to the loopback service and stream the response.
-/// `rewrite` controls path-mode `Location` rewriting (off in subdomain mode).
-async fn http_proxy(port: u16, target: &str, req: Request<Body>, rewrite: bool) -> Response {
+/// `prefix` (path mode) confines cookies and rewrites `Location` under it;
+/// `None` (subdomain mode) leaves them alone.
+async fn http_proxy(port: u16, target: &str, req: Request<Body>, prefix: Option<&str>) -> Response {
     let url = format!("http://127.0.0.1:{port}{target}");
 
     let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
@@ -272,9 +443,9 @@ async fn http_proxy(port: u16, target: &str, req: Request<Body>, rewrite: bool) 
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp_headers = upstream.headers().clone();
     strip_hop_by_hop(&mut resp_headers);
-    confine_set_cookies(&mut resp_headers, rewrite.then_some(port));
-    if rewrite {
-        rewrite_location(&mut resp_headers, port);
+    confine_set_cookies(&mut resp_headers, prefix);
+    if let Some(prefix) = prefix {
+        rewrite_location(&mut resp_headers, port, prefix);
     }
 
     let stream = upstream.bytes_stream();
@@ -372,9 +543,9 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// Rewrite a redirect `Location` back under the `/proxy/<port>/` prefix so the
+/// Rewrite a redirect `Location` back under the tunnel `prefix` so the
 /// browser stays inside the tunnel (path mode only).
-fn rewrite_location(headers: &mut HeaderMap, port: u16) {
+fn rewrite_location(headers: &mut HeaderMap, port: u16, prefix: &str) {
     let Some(loc) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
         return;
     };
@@ -382,7 +553,7 @@ fn rewrite_location(headers: &mut HeaderMap, port: u16) {
     let new = if loc.starts_with("//") {
         None
     } else if let Some(rest) = loc.strip_prefix('/') {
-        Some(format!("/proxy/{port}/{rest}"))
+        Some(format!("{prefix}/{rest}"))
     } else {
         let loopbacks = [
             format!("http://127.0.0.1:{port}"),
@@ -391,7 +562,7 @@ fn rewrite_location(headers: &mut HeaderMap, port: u16) {
         loopbacks.iter().find_map(|origin| {
             loc.strip_prefix(origin).map(|rest| {
                 let rest = if rest.is_empty() { "/" } else { rest };
-                format!("/proxy/{port}{rest}")
+                format!("{prefix}{rest}")
             })
         })
     };
@@ -429,8 +600,8 @@ fn strip_session_cookie(headers: &mut HeaderMap) {
 
 /// Keep the dev server's cookies from reaching the IDE: its `Set-Cookie` may
 /// not name the session cookie or widen itself with `Domain`, and in path
-/// mode (`port` given) its path is moved under `/proxy/<port>`.
-fn confine_set_cookies(headers: &mut HeaderMap, port: Option<u16>) {
+/// mode (`prefix` given) its path is moved under that tunnel prefix.
+fn confine_set_cookies(headers: &mut HeaderMap, prefix: Option<&str>) {
     let originals: Vec<String> = headers
         .get_all(header::SET_COOKIE)
         .iter()
@@ -452,18 +623,18 @@ fn confine_set_cookies(headers: &mut HeaderMap, port: Option<u16>) {
             if lower.starts_with("domain=") {
                 continue;
             }
-            match (port, lower.strip_prefix("path=")) {
-                (Some(port), Some(_)) => {
+            match (prefix, lower.strip_prefix("path=")) {
+                (Some(prefix), Some(_)) => {
                     let path = &attr["path=".len()..];
                     let path = if path.starts_with('/') { path } else { "/" };
-                    out.push(format!("Path=/proxy/{port}{path}"));
+                    out.push(format!("Path={prefix}{path}"));
                     has_path = true;
                 }
                 _ => out.push(attr.to_string()),
             }
         }
-        if let (Some(port), false) = (port, has_path) {
-            out.push(format!("Path=/proxy/{port}/"));
+        if let (Some(prefix), false) = (prefix, has_path) {
+            out.push(format!("Path={prefix}/"));
         }
         if let Ok(v) = HeaderValue::from_str(&out.join("; ")) {
             headers.append(header::SET_COOKIE, v);
@@ -476,12 +647,12 @@ mod tests {
     use super::{confine_set_cookies, strip_session_cookie};
     use axum::http::{header, HeaderMap, HeaderValue};
 
-    fn set_cookies(input: &[&'static str], port: Option<u16>) -> Vec<String> {
+    fn set_cookies(input: &[&'static str], prefix: Option<&str>) -> Vec<String> {
         let mut headers = HeaderMap::new();
         for c in input {
             headers.append(header::SET_COOKIE, HeaderValue::from_static(c));
         }
-        confine_set_cookies(&mut headers, port);
+        confine_set_cookies(&mut headers, prefix);
         headers
             .get_all(header::SET_COOKIE)
             .iter()
@@ -532,7 +703,7 @@ mod tests {
                     "rustic_session=evil; Path=/",
                     "e=f; Path=relative",
                 ],
-                Some(3000),
+                Some("/proxy/3000"),
             ),
             vec![
                 "sid=1; Path=/proxy/3000/; HttpOnly",

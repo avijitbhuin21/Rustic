@@ -164,7 +164,7 @@ async fn launch(app: AppHandle, target: SpawnTarget) -> Result<SpawnedAgent, Str
         .map_err(|e| format!("spawn_external_agent task panicked: {e}"))?
 }
 
-fn launch_blocking(
+pub(crate) fn launch_blocking(
     app: AppHandle,
     data_dir: PathBuf,
     target: SpawnTarget,
@@ -201,6 +201,7 @@ fn launch_blocking(
     };
 
     let session_id = info.id;
+    rustic_app::hub::broker::note_cli_spawn(&prep.row_id, session_id);
     let poll_buffer = Arc::clone(&buffer);
     spawn_output_reader(app.clone(), session_id, reader, buffer, emulator);
     spawn_session_monitor(app.clone(), session_id, child, false, info.pid);

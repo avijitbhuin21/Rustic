@@ -2,6 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+/// Stable id of the "Rustic-Agent" hub project behind the "All" picker entry.
+/// It is a real project row (so tasks, memory and file tools work unchanged)
+/// rooted in the app-data dir; UI lists filter it out of the normal projects.
+pub const HUB_PROJECT_ID: &str = "__rustic_agent__";
+/// Display name of the hub project.
+pub const HUB_PROJECT_NAME: &str = "Rustic-Agent";
+
+/// Whether `id` is the hub project.
+pub fn is_hub_project(id: &str) -> bool {
+    id == HUB_PROJECT_ID
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,

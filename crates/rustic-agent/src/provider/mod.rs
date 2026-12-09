@@ -526,6 +526,14 @@ pub fn provider_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Process-wide provider client, so turns reuse warm TLS connections. Only
+/// for callers on the long-lived agent runtime: a pooled connection is tied
+/// to the runtime that opened it and dies with it.
+pub fn shared_provider_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(provider_http_client).clone()
+}
+
 /// Up to 4 attempts with 1s→2s→4s backoff (longer when the server sends
 /// `Retry-After`). Retries only transient errors (408/429/5xx, connect/timeout);
 /// surfaces deterministic failures immediately.

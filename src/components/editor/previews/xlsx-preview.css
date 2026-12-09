@@ -16,3 +16,12 @@
   position: absolute;
   inset: 0;
 }
+
+/* Univer mounts its own id-less sonner <Toaster> for notifications. sonner's
+   toast store is a module singleton shared with the app, so every Rustic toast
+   was rendered a second time (bottom-right) once a spreadsheet was opened.
+   Univer's notifications still reach the app's Toaster; its message toaster
+   has its own id and is untouched. */
+[data-sonner-toaster][class*="univer-shadow-md"] {
+  display: none !important;
+}

@@ -93,6 +93,7 @@ commands.allow = [
   "get_budget_settings",
   "get_default_projects_dir",
   "get_file_size",
+  "get_hub_children_cost",
   "get_logs_dir",
   "get_mcp_server_projects",
   "get_memory",

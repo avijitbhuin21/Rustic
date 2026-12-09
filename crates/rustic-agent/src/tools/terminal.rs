@@ -364,6 +364,7 @@ fn checkpoint_before_command(context: &ToolContext) {
         context.current_user_message_id.as_ref(),
     ) {
         let _ = history.checkpoint_pre_bash(message_id);
+        crate::file_history::background::drop_for_task(history, &context.task_id);
     }
 }
 
@@ -674,11 +675,24 @@ async fn launch_command(
     }
 
     // Hand-off: the command keeps running in the background. Sweep now so what
-    // it wrote during the inline wait is credited to the task. The window is
-    // deliberately not held open until the command ends: a never-ending
-    // process (dev server) would then pull every later change on disk — the
-    // user's own edits included — into this task's revert scope.
+    // it wrote during the inline wait is credited to the task, and open a
+    // window so what it writes later is credited too, but only if it exits on
+    // its own (see `file_history::background`). A never-ending process (dev
+    // server) never credits anything.
     enqueue_sweep(context, bash_start_for_sweep);
+    if let (Some(history), Some(worker), Some(message_id)) = (
+        context.file_history.as_ref(),
+        context.sweep_worker.as_ref(),
+        context.current_user_message_id.as_ref(),
+    ) {
+        crate::file_history::background::open_window(
+            session_id,
+            (**history).clone(),
+            std::sync::Arc::clone(worker),
+            &context.task_id,
+            message_id,
+        );
+    }
 
     Ok(ToolOutput {
         content: format!(
@@ -876,6 +890,7 @@ async fn kill_terminal(params: Value, context: &ToolContext) -> Result<ToolOutpu
         }
     }
 
+    crate::file_history::background::on_session_closed(id);
     match broker.kill(id) {
         Ok(()) => Ok(ToolOutput {
             content: format!("Closed terminal #{}.", id),

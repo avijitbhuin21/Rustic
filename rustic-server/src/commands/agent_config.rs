@@ -559,17 +559,23 @@ struct SetBudgetArg {
     daily_cost_ceiling_cents: Option<u64>,
     #[serde(default)]
     soft_turn_limit: Option<u32>,
+    #[serde(default)]
+    max_hub_children: Option<usize>,
 }
 
 fn set_budget_settings(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
     let a: SetBudgetArg = parse(args)?;
     let mut agent = ctx.state().agent.lock_safe();
     let preserved_subagents = agent.ai_config.budget.max_concurrent_subagents;
+    let hub_cap = a
+        .max_hub_children
+        .or(agent.ai_config.budget.max_hub_children);
     agent.ai_config.budget = rustic_agent::budget::BudgetSettings {
         max_concurrent_streams: a.max_concurrent_streams,
         daily_cost_ceiling_cents: a.daily_cost_ceiling_cents,
         max_concurrent_subagents: preserved_subagents,
         soft_turn_limit: a.soft_turn_limit,
+        max_hub_children: hub_cap,
     };
     persist_ai_config(ctx, &agent.ai_config)?;
     ok(())

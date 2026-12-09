@@ -22,6 +22,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "process", "tim
 rustic-core = { workspace = true }
 rustic-db = { workspace = true }
 rustic-agent = { workspace = true }
+rustic-git = { workspace = true }
 rustic-terminal = { workspace = true }
 
 base64 = { workspace = true }

@@ -23,11 +23,13 @@ fn map_row(row: &Row) -> rusqlite::Result<ExternalAgentSessionRow> {
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
         last_active_at: row.get(10)?,
+        origin_task_id: row.get(11)?,
     })
 }
 
 const SELECT_COLS: &str = "id, project_id, agent, pty_key, external_session_id, title, \
-                           transcript_path, cwd, created_at, updated_at, last_active_at";
+                           transcript_path, cwd, created_at, updated_at, last_active_at, \
+                           origin_task_id";
 
 impl Database {
     /// Register a freshly spawned session. `external_session_id` is unknown at
@@ -45,6 +47,24 @@ impl Database {
                  (id, project_id, agent, pty_key, cwd, last_active_at)
              VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))",
             params![id, project_id, agent, pty_key, cwd],
+        )?;
+        Ok(())
+    }
+
+    /// Every session an all-projects (hub) task started.
+    pub fn list_hub_cli_sessions(&self) -> Result<Vec<ExternalAgentSessionRow>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {SELECT_COLS} FROM external_agent_sessions WHERE origin_task_id IS NOT NULL"
+        ))?;
+        let rows = stmt.query_map([], map_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Mark a session as started by an all-projects (hub) task (migration 031).
+    pub fn set_external_agent_session_origin(&self, id: &str, origin_task_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE external_agent_sessions SET origin_task_id = ?2 WHERE id = ?1",
+            params![id, origin_task_id],
         )?;
         Ok(())
     }
@@ -132,6 +152,16 @@ impl Database {
 
         tx.commit()?;
         Ok(Some(survivor))
+    }
+
+    /// Set a session's title by row id (used for hub-started sessions, whose
+    /// first prompt is a manager brief that makes a poor title).
+    pub fn set_external_agent_session_title_by_id(&self, id: &str, title: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE external_agent_sessions SET title = ?2 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
     }
 
     /// Set the display title from the first user prompt. Later prompts must not

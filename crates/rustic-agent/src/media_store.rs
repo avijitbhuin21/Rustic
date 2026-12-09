@@ -289,11 +289,105 @@ pub fn dehydrate(content: &mut [ContentBlock]) -> usize {
     moved
 }
 
+/// Budget for encoded request images held in memory, counted in base64 bytes.
+const REQUEST_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One cached request payload: the base64 text and the media type it was sent as.
+#[derive(Clone)]
+struct CachedRequestImage {
+    b64: std::sync::Arc<str>,
+    media_type: Option<&'static str>,
+    last_used: u64,
+}
+
+/// Byte-bounded LRU of base64 request payloads, keyed by `(store name, variant)`.
+/// Names are content addresses, so an entry can't go stale; `variant` is the
+/// side cap the payload was encoded under, so differently sized encodings of
+/// one name never collide.
+#[derive(Default)]
+struct RequestCache {
+    entries: std::collections::HashMap<(String, u32), CachedRequestImage>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl RequestCache {
+    /// Return the cached entry for `key`, marking it most recently used.
+    fn get(&mut self, key: &(String, u32)) -> Option<(std::sync::Arc<str>, Option<&'static str>)> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some((entry.b64.clone(), entry.media_type))
+    }
+
+    /// Insert `key`, evicting least-recently-used entries until the budget holds.
+    fn insert(
+        &mut self,
+        key: (String, u32),
+        b64: std::sync::Arc<str>,
+        media_type: Option<&'static str>,
+        budget: usize,
+    ) {
+        self.tick += 1;
+        let size = b64.len();
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.b64.len();
+        }
+        if size > budget {
+            return;
+        }
+        while self.bytes + size > budget {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(gone) = self.entries.remove(&victim) {
+                self.bytes -= gone.b64.len();
+            }
+        }
+        self.bytes += size;
+        self.entries.insert(
+            key,
+            CachedRequestImage {
+                b64,
+                media_type,
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
+static REQUEST_CACHE: std::sync::Mutex<Option<RequestCache>> = std::sync::Mutex::new(None);
+
+/// Run `f` against the process-wide request cache.
+fn with_request_cache<T>(f: impl FnOnce(&mut RequestCache) -> T) -> T {
+    let mut guard = REQUEST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    f(guard.get_or_insert_with(RequestCache::default))
+}
+
 /// Stored payload `name` as base64 for a provider request, capped at
 /// [`REQUEST_IMAGE_SIDE`]. A downscaled copy is cached next to the original
-/// (`<name>.r<side>`) so the resize happens once. Returns the base64 and,
-/// when it was re-encoded, the new media type.
+/// (`<name>.r<side>`) so the resize happens once. Encoded results are kept in a
+/// process-wide LRU so a tool round doesn't re-read and re-encode every image.
+/// Returns the base64 and, when it was re-encoded, the new media type.
 pub fn load_base64_for_request(name: &str) -> Option<(String, Option<&'static str>)> {
+    let key = (name.to_string(), REQUEST_IMAGE_SIDE);
+    if let Some((b64, mt)) = with_request_cache(|c| c.get(&key)) {
+        return Some((b64.to_string(), mt));
+    }
+    let (b64, mt) = encode_for_request(name)?;
+    let shared: std::sync::Arc<str> = std::sync::Arc::from(b64.as_str());
+    with_request_cache(|c| c.insert(key, shared, mt, REQUEST_CACHE_BYTES));
+    Some((b64, mt))
+}
+
+/// Read and encode `name` for a request without consulting the in-memory cache.
+fn encode_for_request(name: &str) -> Option<(String, Option<&'static str>)> {
     let path = path_for(name)?;
     let cache = path.with_file_name(format!(
         "{}.r{REQUEST_IMAGE_SIDE}",
@@ -462,6 +556,48 @@ pub fn prune_orphans(keep: &std::collections::HashSet<String>) -> (usize, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arc(s: &str) -> std::sync::Arc<str> {
+        std::sync::Arc::from(s)
+    }
+
+    #[test]
+    fn request_cache_hits_without_reencoding() {
+        let mut c = RequestCache::default();
+        let key = ("a".repeat(64), REQUEST_IMAGE_SIDE);
+        assert!(c.get(&key).is_none());
+        c.insert(key.clone(), arc("AAAA"), Some("image/png"), 100);
+        let (b64, mt) = c.get(&key).expect("hit");
+        assert_eq!((&*b64, mt), ("AAAA", Some("image/png")));
+    }
+
+    #[test]
+    fn request_cache_evicts_least_recently_used_at_the_budget() {
+        let mut c = RequestCache::default();
+        let k = |n: &str| (n.to_string(), REQUEST_IMAGE_SIDE);
+        c.insert(k("one"), arc("1111"), None, 8);
+        c.insert(k("two"), arc("2222"), None, 8);
+        assert!(c.get(&k("one")).is_some());
+        c.insert(k("three"), arc("3333"), None, 8);
+        assert!(c.get(&k("two")).is_none(), "LRU entry evicted");
+        assert!(c.get(&k("one")).is_some());
+        assert!(c.get(&k("three")).is_some());
+        assert_eq!(c.bytes, 8);
+    }
+
+    #[test]
+    fn request_cache_skips_oversized_and_keeps_variants_apart() {
+        let mut c = RequestCache::default();
+        c.insert(("big".into(), 1), arc("0123456789"), None, 4);
+        assert!(c.get(&("big".into(), 1)).is_none());
+        assert_eq!(c.bytes, 0);
+        c.insert(("img".into(), 512), arc("AA"), None, 100);
+        c.insert(("img".into(), 1024), arc("BBBB"), None, 100);
+        assert_eq!(&*c.get(&("img".into(), 512)).unwrap().0, "AA");
+        assert_eq!(&*c.get(&("img".into(), 1024)).unwrap().0, "BBBB");
+        c.insert(("img".into(), 512), arc("CCC"), None, 100);
+        assert_eq!(c.bytes, 7, "replacing an entry re-counts its bytes");
+    }
 
     fn png_b64() -> String {
         base64::engine::general_purpose::STANDARD.encode([137, 80, 78, 71, 13, 10, 26, 10])

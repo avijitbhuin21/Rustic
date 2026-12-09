@@ -50,6 +50,9 @@
     { "id": "2026-12-02-fix-25", "op": "fix", "issue": 25 },
     { "id": "2026-12-02-fix-26", "op": "fix", "issue": 26 },
     { "id": "2026-12-02-fix-27", "op": "fix", "issue": 27 },
-    { "id": "2026-12-02-release-0.8.7", "op": "release", "version": "0.8.7" }
+    { "id": "2026-12-02-release-0.8.7", "op": "release", "version": "0.8.7" },
+    { "id": "2026-12-07-fix-38", "op": "fix", "issue": 38, "resolution": "Fixed in source, ships in the next release. An earlier project-scope uninstall had put the server on that project's disabled list, and adding it again at user scope did not clear it, so it connected but never routed there. A user-scope add_mcp_server now also enables the server in the current project, and its result says whether the server is active in this project instead of reporting the tools as callable when they are not. Not covered: a project .mcp.json that still asks for approval after the prompt was accepted." },
+    { "id": "2026-12-07-fix-39", "op": "fix", "issue": 39, "resolution": "Fixed in source, ships in the next release. The saved backend was the old MCP option, which turned off both the built-in web_search tool and the model's own search, expecting an MCP server to provide a tool named web_search. That setting now falls back to the model's native search when no such MCP tool is connected. The system prompt no longer tells the agent to load web_search through tool_search, and tool_search now explains why web search is unavailable when it is." },
+    { "id": "2026-12-07-fix-40", "op": "fix", "issue": 40, "resolution": "Fixed in source, ships in the next release. Web Search settings are now an ordered list of providers: Native (the model's own search), Perplexity (new), Tavily, Brave and an MCP tool slot (TinyFish fits here). Each has its own switch and key. Native is used when it comes first and the model supports it; otherwise web_search tries the other providers in order, moves on after a missing key, an error, a rate limit or a timeout, and says which provider answered. Native cannot be a fallback below another provider, because it runs inside the model." }
   ]
 }

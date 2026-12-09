@@ -28,6 +28,13 @@ impl OpenAiProvider {
         }
     }
 
+    /// Provider on the process-wide client (agent-runtime callers only).
+    pub fn shared() -> Self {
+        Self {
+            client: super::shared_provider_client(),
+        }
+    }
+
     async fn chat_via_responses(
         &self,
         messages: &[Message],
@@ -84,19 +91,11 @@ impl OpenAiProvider {
         // `convert_responses_api_response` lifts into a synthetic
         // `web_search` ToolUse + ToolResult pair — same UI treatment as
         // Anthropic's and Gemini's server-side web search.
-        let mut saw_web_search = false;
         let function_tools: Vec<&ToolDef> = super::sorted_tools(tools)
             .into_iter()
-            .filter(|t| {
-                if t.name == "web_search" {
-                    saw_web_search = true;
-                    !config.web_search_enabled
-                } else {
-                    true
-                }
-            })
+            .filter(|t| t.name != "web_search" || !config.web_search_enabled)
             .collect();
-        let want_server_web_search = config.web_search_enabled || saw_web_search;
+        let want_server_web_search = config.web_search_enabled;
 
         if !function_tools.is_empty() || want_server_web_search {
             let mut oai_tools: Vec<serde_json::Value> = function_tools

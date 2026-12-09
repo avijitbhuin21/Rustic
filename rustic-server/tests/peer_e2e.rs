@@ -137,11 +137,14 @@ async fn pair(a: &Arc<Node>, b: &Arc<Node>) -> (String, String) {
     let mut b_events = b.shared.ctx.hub.subscribe();
     let dev = a.call("lan_add_manual", json!({ "address": b.base })).await;
     let b_id = dev["device_id"].as_str().unwrap().to_string();
+    // UI flow: the code is shown first (this already raises B's prompt).
+    let code = a.call("lan_pair_code", json!({ "deviceId": b_id })).await;
+    let req = next_event(&mut b_events, "lan-pair-request").await;
+    assert_eq!(req["code"], code, "both machines must show the same code");
     let pair = {
         let (a, id) = (a.clone(), b_id.clone());
         tokio::spawn(async move { a.try_call("lan_pair", json!({ "deviceId": id })).await })
     };
-    let req = next_event(&mut b_events, "lan-pair-request").await;
     b.call(
         "lan_respond_pair",
         json!({ "requestId": req["request_id"], "accept": true }),
@@ -1001,24 +1004,45 @@ async fn a_request_reusing_a_paired_device_id_inherits_nothing() {
 
     // Someone else on the network asks to pair, claiming A's id and fingerprint.
     let send = |token: &'static str| {
-        let url = format!("{}/lan/pair", b.base);
+        let base = b.base.clone();
         let body = json!({
             "device_id": a_id,
             "name": "A (really someone else)",
             "fingerprint": before.fingerprint,
             "token": token,
+            "nonce": token,
         });
         tokio::spawn(async move {
-            reqwest::Client::new()
-                .post(url)
-                .header("x-rustic-version", rustic_app::peer::app_version())
-                .json(&body)
-                .send()
+            let post = |path: &str, body: Value| {
+                reqwest::Client::new()
+                    .post(format!("{base}{path}"))
+                    .header("x-rustic-version", rustic_app::peer::app_version())
+                    .json(&body)
+                    .send()
+            };
+            let commit: Value = post("/lan/pair/commit", json!({}))
                 .await
                 .unwrap()
-                .json::<Value>()
+                .json()
                 .await
-                .unwrap()
+                .unwrap();
+            let mut body = body;
+            body["session"] = commit["session"].clone();
+            let shown: Value = post("/lan/pair", body).await.unwrap().json().await.unwrap();
+            assert_eq!(
+                rustic_app::peer::pair_commitment(shown["nonce"].as_str().unwrap()),
+                commit["commitment"].as_str().unwrap(),
+                "the revealed nonce matches the commitment"
+            );
+            post(
+                "/lan/pair/wait",
+                json!({ "request_id": shown["request_id"] }),
+            )
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
         })
     };
     let mut b_events = b.shared.ctx.hub.subscribe();

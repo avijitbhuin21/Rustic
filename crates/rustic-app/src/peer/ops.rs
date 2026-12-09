@@ -834,39 +834,155 @@ pub async fn set_device_name(host: &HostRef, lan: &LanState, name: &str) -> Resu
     Ok(())
 }
 
-/// The code this machine shows while pairing with `device_id`. Mints the
-/// token the pairing request will carry, since the code depends on it.
-pub fn pair_code(lan: &LanState, device_id: &str) -> Result<String, String> {
-    let mut inner = lan.lock();
-    let my_fp = inner
+/// The code this machine shows while pairing with `device_id`. Runs the
+/// commit-reveal handshake: fetches the listener's commitment, sends our
+/// nonce (which raises the prompt there), checks the revealed nonce against
+/// the commitment, and keeps the session for [`pair`] to collect the answer.
+pub async fn pair_code(host: &HostRef, lan: &LanState, device_id: &str) -> Result<String, String> {
+    let me = lan
+        .lock()
         .identity
-        .as_ref()
-        .map(|me| me.fingerprint.clone())
+        .clone()
         .ok_or("Turn on local-network sync first")?;
-    let Some(d) = inner.candidate(device_id) else {
-        return Err("That device is not on the network right now".into());
+    let target = pair_target(host, lan, device_id).await?;
+    let client = super::peer_client(&target.fingerprint, &target.addr, &[])?;
+    let base = super::base_url(&target.addr);
+    // Version gate before bothering the other user.
+    if let Ok(r) = client
+        .get(format!("{base}/lan/info"))
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        let theirs = body
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        lan.lock()
+            .versions
+            .insert(target.device_id.clone(), theirs.clone());
+        let protocol = body
+            .get("pair_protocol")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        if theirs != super::app_version() || protocol != super::PAIR_PROTOCOL {
+            return Err(super::version_mismatch_message(&target.name, Some(&theirs)));
+        }
+    }
+    let commit = client
+        .post(format!("{base}/lan/pair/commit"))
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach {}: {e}", target.name))?;
+    let status = commit.status();
+    let commit: serde_json::Value = commit.json().await.unwrap_or_default();
+    if status == reqwest::StatusCode::CONFLICT {
+        let theirs = commit
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        return Err(super::version_mismatch_message(
+            &target.name,
+            theirs.as_deref(),
+        ));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Err(super::version_mismatch_message(&target.name, None));
+    }
+    if !status.is_success() {
+        return Err(pair_failure_message(&target.name, status.as_u16(), &commit));
+    }
+    let (Some(session), Some(commitment)) = (
+        commit.get("session").and_then(|v| v.as_str()),
+        commit.get("commitment").and_then(|v| v.as_str()),
+    ) else {
+        return Err(format!(
+            "{} sent an invalid pairing commitment",
+            target.name
+        ));
     };
     let token = super::random_token()?;
-    let code = super::pairing_code(&my_fp, &d.fingerprint, &token);
-    inner.pair_tokens.insert(device_id.to_string(), token);
+    let nonce = super::random_token()?;
+    tracing::info!(device = %target.device_id, addr = %target.addr, "peer: sending pairing request");
+    let resp = client
+        .post(format!("{base}/lan/pair"))
+        .timeout(std::time::Duration::from_secs(20))
+        .json(&serde_json::json!({
+            "device_id": me.device_id,
+            "name": me.device_name,
+            "fingerprint": me.fingerprint,
+            "token": token,
+            "session": session,
+            "nonce": nonce,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!(device = %target.device_id, addr = %target.addr, "peer: pairing request failed: {e}");
+            format!("Could not reach {}: {e}", target.name)
+        })?;
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let theirs = body
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        return Err(super::version_mismatch_message(
+            &target.name,
+            theirs.as_deref(),
+        ));
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let msg = pair_failure_message(&target.name, status.as_u16(), &body);
+        tracing::warn!(device = %target.device_id, status = status.as_u16(), "peer: pairing request refused: {msg}");
+        return Err(msg);
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let (Some(request_id), Some(nonce_l)) = (
+        body.get("request_id").and_then(|v| v.as_str()),
+        body.get("nonce").and_then(|v| v.as_str()),
+    ) else {
+        return Err(format!("{} sent an invalid pairing reply", target.name));
+    };
+    let code = super::reveal_pairing_code(
+        &me.fingerprint,
+        &target.fingerprint,
+        &nonce,
+        commitment,
+        nonce_l,
+    )
+    .map_err(|_| {
+        tracing::warn!(device = %target.device_id, "peer: revealed pairing nonce does not match its commitment");
+        format!(
+            "{}'s pairing answer did not match what it committed to — something between the two machines may be interfering. Pairing stopped.",
+            target.name
+        )
+    })?;
+    lan.lock().pair_sessions.insert(
+        device_id.to_string(),
+        super::PairSession {
+            token,
+            request_id: request_id.to_string(),
+        },
+    );
     Ok(code)
 }
 
-/// The code shown while (re-)pairing a device we already know (paired peers
-/// aren't kept in the candidate lists).
+/// The code shown while pairing or re-pairing `device_id`. Synchronous for
+/// the existing host commands; runs [`pair_code`] on the current runtime.
 pub fn pair_code_for(host: &HostRef, lan: &LanState, device_id: &str) -> Result<String, String> {
-    pair_code(lan, device_id).or_else(|e| {
-        let me = lan
-            .lock()
-            .identity
-            .clone()
-            .ok_or("Turn on local-network sync first")?;
-        let peer = paired(host, device_id).map_err(|_| e)?;
-        let token = super::random_token()?;
-        let code = super::pairing_code(&me.fingerprint, &peer.fingerprint, &token);
-        lan.lock().pair_tokens.insert(device_id.to_string(), token);
-        Ok(code)
-    })
+    let handle = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return Err("pairing needs a multi-threaded runtime".into());
+    }
+    tokio::task::block_in_place(|| handle.block_on(pair_code(host, lan, device_id)))
 }
 
 /// User-facing text for a non-2xx answer to `POST /lan/pair` (409 handled
@@ -971,45 +1087,27 @@ pub async fn pair(host: &HostRef, lan: &LanState, device_id: &str) -> Result<Str
         .identity
         .clone()
         .ok_or("Turn on local-network sync first")?;
+    // The handshake behind the code already on screen; run it now if no
+    // code was shown (API callers).
+    let session = lan.lock().pair_sessions.remove(device_id);
+    let session = match session {
+        Some(s) => s,
+        None => {
+            pair_code(host, lan, device_id).await?;
+            lan.lock()
+                .pair_sessions
+                .remove(device_id)
+                .ok_or("pairing session vanished")?
+        }
+    };
     let target = pair_target(host, lan, device_id).await?;
     let client = super::peer_client(&target.fingerprint, &target.addr, &[])?;
-    // Version gate before bothering the other user.
-    if let Ok(r) = client
-        .get(format!("{}/lan/info", super::base_url(&target.addr)))
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-    {
-        let body: serde_json::Value = r.json().await.unwrap_or_default();
-        let theirs = body
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        lan.lock()
-            .versions
-            .insert(target.device_id.clone(), theirs.clone());
-        if theirs != super::app_version() {
-            return Err(super::version_mismatch_message(&target.name, Some(&theirs)));
-        }
-    }
-    tracing::info!(device = %target.device_id, addr = %target.addr, "peer: sending pairing request");
-    // The token behind the code already on screen, if one was shown.
-    let minted = lan.lock().pair_tokens.remove(device_id);
-    let token_in = match minted {
-        Some(t) => t,
-        None => super::random_token()?,
-    };
+    let token_in = session.token;
     let cancel = begin_outgoing(lan, device_id);
     let send = client
-        .post(format!("{}/lan/pair", super::base_url(&target.addr)))
-        .timeout(std::time::Duration::from_secs(100))
-        .json(&serde_json::json!({
-            "device_id": me.device_id,
-            "name": me.device_name,
-            "fingerprint": me.fingerprint,
-            "token": token_in,
-        }))
+        .post(format!("{}/lan/pair/wait", super::base_url(&target.addr)))
+        .timeout(std::time::Duration::from_secs(110))
+        .json(&serde_json::json!({ "request_id": session.request_id }))
         .send();
     let resp = tokio::select! {
         r = send => r,

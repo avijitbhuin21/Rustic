@@ -232,6 +232,7 @@ pub fn build_shared(config: ServerConfig) -> anyhow::Result<Arc<Shared>> {
         github_notify: Arc::new(tokio::sync::Notify::new()),
         lan: rustic_app::peer::LanState::default(),
     };
+    crate::commands::agent_hub::install_cli_observer(ctx.clone());
 
     Ok(Arc::new(Shared {
         rate: auth::RateLimiter::new(config.login_max_attempts, config.login_lockout_secs),

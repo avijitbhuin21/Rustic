@@ -62,7 +62,7 @@ const SEARCH_INDEX = [
   { tab: 'appearance', section: 'Color Palette', anchor: 'color-palette', keywords: ['Theme', 'Import theme', 'Dark', 'Light', 'Colors'] },
   { tab: 'shortcuts', section: 'Keyboard Shortcuts', anchor: null, keywords: ['Keybinding', 'Remap', 'Hotkey', 'Import keybindings', 'Reset keybindings'] },
   { tab: 'agent-providers', section: 'AI Providers', anchor: 'ai-providers', keywords: ['Anthropic', 'Claude', 'OpenAI', 'Gemini', 'OpenRouter', 'FreeBuff', 'API key', 'Model', 'OpenAI-compatible', 'Base URL', 'Connect'] },
-  { tab: 'agent-tools', section: 'Tools', anchor: 'tools', keywords: ['Web Search', 'Web Fetch', 'Tavily', 'Image creator', 'Video creator', 'Animator', 'Media', 'image_create', 'video_create', 'animate'] },
+  { tab: 'agent-tools', section: 'Tools', anchor: 'tools', keywords: ['Web Search', 'Web Fetch', 'Tavily', 'Perplexity', 'Brave', 'Image creator', 'Video creator', 'Animator', 'Media', 'image_create', 'video_create', 'animate'] },
   { tab: 'agent-tools', section: 'MCP Servers', anchor: 'mcp-servers', keywords: ['MCP', 'Server', 'mcp.json', 'Transport'] },
   { tab: 'agent-library', section: 'Skills', anchor: 'skills', keywords: ['Skill', 'Add skill'] },
   { tab: 'agent-library', section: 'Workflows', anchor: 'workflows', keywords: ['Workflow', 'Add workflow'] },

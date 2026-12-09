@@ -33,56 +33,199 @@ import { SubAgentSection } from './subagent-section';
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
 
-export const WEB_SEARCH_BACKENDS = ['Tavily', 'Brave', 'Mcp'];
+export const WEB_SEARCH_KINDS = ['Native', 'Perplexity', 'Tavily', 'Brave', 'McpTool'];
+const WEB_SEARCH_LABELS = {
+  Native: 'Native', Perplexity: 'Perplexity', Tavily: 'Tavily', Brave: 'Brave', McpTool: 'MCP tool',
+};
+const WEB_SEARCH_HINTS = {
+  Native: "The model's own search (Claude, Gemini, OpenAI). Skipped on models without it.",
+  Perplexity: 'Perplexity Search API key (pplx-…)',
+  Tavily: 'Tavily API key (tvly-…)',
+  Brave: 'Brave Search API key',
+  McpTool: 'Name of an MCP tool that takes { "query" }',
+};
 
-export function WebSearchDialog({ open, onClose, value, providers, onSave }) {
-  const [backend, setBackend] = useState(value?.backend || 'Tavily');
-  const [apiKey, setApiKey] = useState(value?.api_key || '');
+// Mirrors WebSearchConfig::effective_providers in crates/rustic-agent/src/config.rs:
+// migrates the legacy backend/api_key pair and lists every provider once.
+export function effectiveWebSearchProviders(ws) {
+  const slot = (kind, enabled = false) => ({ kind, enabled, api_key: '', mcp_tool: '' });
+  let out = [];
+  if (Array.isArray(ws?.providers) && ws.providers.length > 0) {
+    for (const s of ws.providers) {
+      if (WEB_SEARCH_KINDS.includes(s?.kind) && !out.some((o) => o.kind === s.kind)) {
+        out.push({ ...slot(s.kind), ...s });
+      }
+    }
+  } else {
+    const backend = ws?.backend || 'Tavily';
+    const key = (ws?.api_key || '').trim();
+    if (backend === 'Mcp') out.push({ ...slot('McpTool', true), mcp_tool: 'web_search' });
+    out.push(slot('Native', true));
+    for (const kind of ['Perplexity', 'Tavily', 'Brave']) {
+      const s = slot(kind, backend === kind && !!key);
+      if (backend === kind) s.api_key = key;
+      out.push(s);
+    }
+  }
+  for (const kind of WEB_SEARCH_KINDS) {
+    if (!out.some((o) => o.kind === kind)) out.push(slot(kind));
+  }
+  return out;
+}
+
+// Why a slot can't serve right now, or '' when it's ready.
+function slotProblem(s) {
+  if (s.kind === 'Native') return '';
+  if (s.kind === 'McpTool') return s.mcp_tool?.trim() ? '' : 'no tool name';
+  return s.api_key?.trim() ? '' : 'no key';
+}
+
+export function webSearchSummary(ws) {
+  const on = effectiveWebSearchProviders(ws).filter((s) => s.enabled);
+  if (on.length === 0) return 'No providers enabled';
+  return on.map((s) => {
+    const p = slotProblem(s);
+    return `${WEB_SEARCH_LABELS[s.kind]}${p ? ` (${p})` : ''}`;
+  }).join(' → ');
+}
+
+// Tool names from every connected MCP server, for the MCP tool suggestions.
+async function loadMcpToolNames() {
+  if (!isTauri()) return [];
+  try {
+    const servers = await invoke('list_mcp_servers', { projectId: null });
+    const connected = (Array.isArray(servers) ? servers : [])
+      .filter((s) => s?.status?.state === 'connected');
+    const lists = await Promise.all(connected.map((s) =>
+      invoke('list_mcp_server_tools', { id: s.id || s.name }).catch(() => [])));
+    return [...new Set(lists.flat().map((t) => t?.name).filter(Boolean))].sort();
+  } catch {
+    return [];
+  }
+}
+
+export function WebSearchDialog({ open, onClose, value, onSave }) {
+  const [slots, setSlots] = useState(() => effectiveWebSearchProviders(value));
+  const [reveal, setReveal] = useState({});
+  const [mcpTools, setMcpTools] = useState([]);
 
   useEffect(() => {
-    if (open) {
-      setBackend(value?.backend || 'Tavily');
-      setApiKey(value?.api_key || '');
-    }
+    if (!open) return;
+    setSlots(effectiveWebSearchProviders(value));
+    setReveal({});
+    let cancelled = false;
+    loadMcpToolNames().then((names) => { if (!cancelled) setMcpTools(names); });
+    return () => { cancelled = true; };
   }, [open, value]);
+
+  const patch = (i, p) => setSlots((list) => list.map((s, j) => (j === i ? { ...s, ...p } : s)));
+  const move = (i, d) => setSlots((list) => {
+    const j = i + d;
+    if (j < 0 || j >= list.length) return list;
+    const next = [...list];
+    [next[i], next[j]] = [next[j], next[i]];
+    return next;
+  });
 
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
-      <DialogContent aria-describedby={undefined} className="w-[460px] sm:max-w-[460px] p-0 gap-0">
+      <DialogContent aria-describedby={undefined} className="w-[600px] sm:max-w-[600px] p-0 gap-0">
         <DialogHeader className="px-5 pt-5 pb-3 border-b border-border/60">
           <DialogTitle className="flex items-center gap-1.5 text-[14px]">
-            Web Search backend
+            Web Search providers
             <InfoTip side="bottom">
-              Used when the active provider can't run web_search server-side (OpenAI Chat Completions, OpenAI-compatible, OpenRouter).
-              Anthropic, Gemini, and GPT-5 already run it server-side — no key needed there.
+              Tried top to bottom. If Native comes first and the model has built-in search, the model searches
+              itself. Otherwise web_search walks the remaining providers in order and falls through on a missing
+              key, an error or a rate limit. Native can&apos;t be a fallback below another provider, because it
+              runs inside the model.
             </InfoTip>
           </DialogTitle>
         </DialogHeader>
-        <div className="px-5 py-4 space-y-3">
-          <div>
-            <div className="text-[10px] uppercase tracking-wider text-muted-foreground/70 mb-1">Backend</div>
-            <Select value={backend} onValueChange={setBackend}>
-              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {WEB_SEARCH_BACKENDS.map((b) => <SelectItem key={b} value={b}>{b}</SelectItem>)}
-              </SelectContent>
-            </Select>
-          </div>
-          {backend !== 'Mcp' && (
-            <div>
-              <div className="text-[10px] uppercase tracking-wider text-muted-foreground/70 mb-1">{backend} API key</div>
-              <Input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                className="h-8 text-xs"
-              />
-            </div>
-          )}
+        <div className="px-5 py-4">
+          <RowGroup inset>
+            {slots.map((s, i) => {
+              const problem = s.enabled ? slotProblem(s) : '';
+              return (
+                <div key={s.kind} className="flex items-center gap-2 px-2 py-2">
+                  <div className="flex flex-col">
+                    <Button
+                      size="icon-sm" variant="ghost" className="size-5 text-muted-foreground"
+                      disabled={i === 0} onClick={() => move(i, -1)} title="Move up"
+                    >
+                      <ChevronDown className="size-3.5 rotate-180" />
+                    </Button>
+                    <Button
+                      size="icon-sm" variant="ghost" className="size-5 text-muted-foreground"
+                      disabled={i === slots.length - 1} onClick={() => move(i, 1)} title="Move down"
+                    >
+                      <ChevronDown className="size-3.5" />
+                    </Button>
+                  </div>
+                  <span className="w-4 text-[11px] text-muted-foreground tabular-nums">{i + 1}</span>
+                  <div className="w-[88px] shrink-0">
+                    <div className="text-[12px] font-medium">{WEB_SEARCH_LABELS[s.kind]}</div>
+                    {problem && <div className="text-[10px] text-muted-foreground">{problem}</div>}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    {s.kind === 'Native' ? (
+                      <div className="text-[11px] text-muted-foreground leading-snug">{WEB_SEARCH_HINTS.Native}</div>
+                    ) : s.kind === 'McpTool' ? (
+                      <>
+                        <Input
+                          value={s.mcp_tool || ''}
+                          onChange={(e) => patch(i, { mcp_tool: e.target.value })}
+                          placeholder={WEB_SEARCH_HINTS.McpTool}
+                          list="web-search-mcp-tools"
+                          className="h-7 text-xs font-mono"
+                        />
+                        <datalist id="web-search-mcp-tools">
+                          {mcpTools.map((n) => <option key={n} value={n} />)}
+                        </datalist>
+                      </>
+                    ) : (
+                      <div className="relative">
+                        <Input
+                          type={reveal[s.kind] ? 'text' : 'password'}
+                          value={s.api_key || ''}
+                          onChange={(e) => patch(i, { api_key: e.target.value })}
+                          placeholder={WEB_SEARCH_HINTS[s.kind]}
+                          className="h-7 pr-8 text-xs"
+                        />
+                        <Button
+                          size="icon-sm" variant="ghost"
+                          className="absolute right-0.5 top-1/2 size-6 -translate-y-1/2 text-muted-foreground"
+                          onClick={() => setReveal((r) => ({ ...r, [s.kind]: !r[s.kind] }))}
+                          title={reveal[s.kind] ? 'Hide key' : 'Show key'}
+                        >
+                          {reveal[s.kind] ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  <Switch checked={!!s.enabled} onCheckedChange={(v) => patch(i, { enabled: v })} />
+                </div>
+              );
+            })}
+          </RowGroup>
         </div>
         <DialogFooter className="mx-0 mb-0 px-5 py-3 border-t border-border/60">
           <Button variant="outline" size="sm" className="text-xs" onClick={onClose}>Cancel</Button>
-          <Button size="sm" className="text-xs" onClick={() => { onSave({ backend, api_key: apiKey }); onClose(); }}>Save</Button>
+          <Button
+            size="sm" className="text-xs"
+            onClick={() => {
+              onSave({
+                providers: slots.map((s) => ({
+                  kind: s.kind,
+                  enabled: !!s.enabled,
+                  api_key: (s.api_key || '').trim(),
+                  mcp_tool: (s.mcp_tool || '').trim(),
+                })),
+              });
+              onClose();
+            }}
+          >
+            Save
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -313,7 +456,7 @@ export function ToolsSection() {
         <ToolRow
           name="Web Search"
           enabled={ws.enabled}
-          summary={`Backend: ${ws.backend || 'Tavily'}${ws.backend !== 'Mcp' && !ws.api_key ? ' · no key' : ''}`}
+          summary={webSearchSummary(ws)}
           onToggle={(v) => update({ web_search: { ...ws, enabled: v } })}
           onConfigure={() => setWsOpen(true)}
         />
@@ -376,7 +519,6 @@ export function ToolsSection() {
         open={wsOpen}
         onClose={() => setWsOpen(false)}
         value={ws}
-        providers={providers}
         onSave={(v) => update({ web_search: { ...ws, ...v } })}
       />
       <MediaToolDialog

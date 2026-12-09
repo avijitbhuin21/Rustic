@@ -1,6 +1,7 @@
 // Submodules. Re-exported so existing handler paths like
 // `commands::agent::fetch_ai_models` keep resolving for tauri::generate_handler!.
 mod audio;
+pub(crate) mod hub;
 mod inline_edit;
 mod mcp;
 mod memory;
@@ -349,6 +350,7 @@ pub async fn create_task(
             goal_turns: 0,
             goal_status: None,
             goal_reason: None,
+            origin_task_id: None,
         };
 
         // Use project default permissions if available, otherwise in-memory project default
@@ -452,6 +454,21 @@ pub async fn send_message(
             .root_path
             .clone()
     };
+    // Hub ("All projects") tasks: roster for the prompt, read reach into every project.
+    let is_hub_task = rustic_app::hub::is_hub_project(&task_project_id);
+    let (hub_roster, hub_read_roots) = if is_hub_task {
+        (
+            rustic_app::hub::broker::roster_lines(state.inner()),
+            rustic_app::hub::broker::other_project_roots(state.inner()),
+        )
+    } else {
+        (String::new(), Vec::new())
+    };
+    let hub_interrupted = if is_hub_task {
+        rustic_app::hub::broker::interrupted_note(&task_id)
+    } else {
+        None
+    };
 
     let t_fh = std::time::Instant::now();
 
@@ -507,6 +524,7 @@ pub async fn send_message(
         snapshot_message_id,
         user_message_index,
     ) = {
+        rustic_app::host_ops::tasks::ensure_messages_loaded(state.inner(), &task_id);
         let mut agent = state.agent.lock_safe();
 
         // Read config values first (immutable access)
@@ -705,10 +723,11 @@ pub async fn send_message(
                 cost_json: None,
                 thinking_tier: None,
                 pinned: false,
-                goal: None,
+                goal: task.info.goal.clone(),
                 goal_turns: 0,
                 goal_status: None,
                 goal_reason: None,
+                origin_task_id: task.info.origin_task_id.clone(),
             })
             .map_err(|e| format!("Failed to persist task: {}", e))?;
         }
@@ -1016,6 +1035,15 @@ pub async fn send_message(
                 rustic_agent::issue_reporting_addendum()
             )
         };
+        let system_prompt = if is_hub_task {
+            format!(
+                "{}{}",
+                system_prompt,
+                rustic_agent::hub_addendum(&hub_roster, hub_interrupted.as_deref())
+            )
+        } else {
+            system_prompt
+        };
 
         // Resolve thinking budget with this precedence:
         //   1. Frontend-provided value for this message (explicit user choice)
@@ -1100,16 +1128,9 @@ pub async fn send_message(
         };
 
         let tool_config_snapshot = agent.tool_config.clone();
-        // MCP-backed web_search overrides the built-in path — when the user
-        // picked "Tavily MCP" as the backend, don't declare the server-side
-        // tool either, so the MCP server's web_search tool takes over without
-        // a name collision.
-        let mcp_backs_web_search = matches!(
-            tool_config_snapshot.web_search.backend,
-            rustic_agent::WebSearchBackend::Mcp
-        );
-        let web_search_for_provider =
-            tool_config_snapshot.web_search.enabled && !mcp_backs_web_search;
+        // The executor re-decides native vs client search every turn from the
+        // provider chain; this is only the upper bound (Native slot enabled).
+        let web_search_for_provider = tool_config_snapshot.web_search.native_allowed();
         let web_fetch_for_provider = tool_config_snapshot.web_fetch.enabled;
 
         // Extract custom pricing from provider_entry if configured (non-zero values)
@@ -1298,24 +1319,26 @@ pub async fn send_message(
         )
     };
 
+    // Turns run on the long-lived agent runtime, so they share one pooled client.
     let provider: Arc<dyn AiProvider> = if provider_type_str == "Claude" {
-        Arc::new(ClaudeProvider::new())
+        Arc::new(ClaudeProvider::shared())
     } else if provider_type_str == "OpenAi" {
-        Arc::new(OpenAiProvider::new())
+        Arc::new(OpenAiProvider::shared())
     } else if provider_type_str == "Gemini" {
-        Arc::new(GeminiProvider::new())
+        Arc::new(GeminiProvider::shared())
     } else if provider_type_str == "Compatible"
         || provider_type_str.starts_with("Compatible:")
         || provider_type_str == "OpenRouter"
     {
-        Arc::new(CompatibleProvider::new(provider_type_str.clone()))
+        Arc::new(CompatibleProvider::shared(provider_type_str.clone()))
     } else if provider_type_str == "FreeBuff" {
         Arc::new(FreeBuffProvider::new())
     } else {
-        Arc::new(ClaudeProvider::new())
+        Arc::new(ClaudeProvider::shared())
     };
 
     let task_id_clone = task_id.clone();
+    let is_hub_task_for_park = is_hub_task;
     let app_clone = app.clone();
 
     // Clone shared maps for background thread
@@ -1591,6 +1614,10 @@ pub async fn send_message(
                 // Copied before the lock is taken: see `sync_history_if_current`.
                 let snapshot = msgs.to_vec();
                 if let Ok(mut agent) = persist_agent_arc.lock() {
+                    if agent.refuses_history_write(&persist_task_id, msgs.len()) {
+                        tracing::error!(target: "rustic::persist", task = %persist_task_id, "refused persist: empty history over an evicted transcript");
+                        return;
+                    }
                     if rustic_app::host_ops::agent_history::sync_history_if_current(
                         &mut agent,
                         &persist_task_id,
@@ -1771,6 +1798,9 @@ pub async fn send_message(
                 agent_terminals: Some(Arc::new(crate::commands::agent_terminals::TauriAgentTerminals::new(app_clone.clone())) as Arc<dyn rustic_agent::AgentTerminals>),
                 peer_agents: Some(Arc::new(peers::TauriPeerAgents::new(app_clone.clone()))
                     as Arc<dyn rustic_agent::PeerAgents>),
+                hub_agents: is_hub_task.then(|| hub::TauriHubHost::agents(app_clone.clone())),
+                extra_read_roots: Arc::new(hub_read_roots.clone()),
+                hub_write_targets: Arc::default(),
                 // P0.3: plan-mode flag captured at send-message time. The
                 // `set_task_plan_mode` Tauri command flips this on the task
                 // record; next turn picks it up here. The executor gates
@@ -1966,6 +1996,7 @@ pub async fn send_message(
                             });
                         }
                         TaskEvent::PermissionRequest { task_id, request_id, operation, description, preview } => {
+                            hub::wake_supervising_hubs(&app_events, &task_id);
                             let _ = app_events.emit("agent-permission-request", AgentPermissionRequestEvent {
                                 task_id,
                                 request_id,
@@ -1975,6 +2006,7 @@ pub async fn send_message(
                             });
                         }
                         TaskEvent::AskUserRequest { task_id, request_id, questions } => {
+                            hub::wake_supervising_hubs(&app_events, &task_id);
                             // P0.2: forward to the frontend's tabbed dialog.
                             // Payload mirrors the tool input shape so the dialog
                             // just renders the questions verbatim.
@@ -2366,6 +2398,10 @@ pub async fn send_message(
             // the newer run re-persists at every stable point.
             let snapshot = messages.clone();
             let superseded = match agent_arc.lock() {
+                Ok(agent) if agent.refuses_history_write(&task_id_clone, messages.len()) => {
+                    tracing::error!(target: "rustic::send_message", task = %task_id_clone, "refused end-of-turn writeback: empty history over an evicted transcript");
+                    true
+                }
                 // Also syncs in-memory task messages with the executor's
                 // complete history (duration-stamped above) when current.
                 Ok(mut agent) => rustic_app::host_ops::agent_history::sync_history_if_current(
@@ -2445,6 +2481,11 @@ pub async fn send_message(
                         // The watcher below resumes it when a child reports.
                         if !subagent_registry.active_for_task(&task_id_clone).is_empty()
                             || subagent_registry.has_pending(&task_id_clone)
+                            || (is_hub_task_for_park
+                                && rustic_app::hub::broker::needs_watch(
+                                    app_clone.state::<AppState>().inner(),
+                                    &task_id_clone,
+                                ))
                         {
                             TaskStatus::WaitingOnSubagents
                         } else {
@@ -2536,15 +2577,89 @@ pub async fn send_message(
             // re-enters send_message with the injection so the orchestrator
             // resumes without the executor blocking inside the turn.
             if final_status == TaskStatus::WaitingOnSubagents {
-                tokio::spawn(watch_subagents_and_resume(
-                    app_clone.clone(),
-                    task_id_clone.clone(),
-                ));
+                if is_hub_task_for_park
+                    && subagent_registry.active_for_task(&task_id_clone).is_empty()
+                    && !subagent_registry.has_pending(&task_id_clone)
+                {
+                    tokio::spawn(watch_hub_children_and_resume(
+                        app_clone.clone(),
+                        task_id_clone.clone(),
+                    ));
+                } else {
+                    tokio::spawn(watch_subagents_and_resume(
+                        app_clone.clone(),
+                        task_id_clone.clone(),
+                    ));
+                }
             }
+
+            // A task the all-projects agent started (or messaged) just
+            // stopped working: wake that hub, like a finished sub-agent wakes
+            // its parent.
+            if is_hub_task_for_park {
+                rustic_app::hub::broker::finish_hub_turn(&task_id_clone);
+            }
+            if !stale_run && final_status != TaskStatus::WaitingOnSubagents {
+                hub::wake_supervising_hubs(&app_clone, &task_id_clone);
+            }
+            rustic_app::host_ops::tasks::evict_idle_histories(
+                app_clone.state::<AppState>().inner(),
+            );
         });
     });
 
     Ok(())
+}
+
+/// Waits (no polling) until a parked hub task's child finishes, fails, or
+/// starts waiting for the user, then resumes the hub with the update — the
+/// child-task twin of `watch_subagents_and_resume`.
+async fn watch_hub_children_and_resume(app: AppHandle, task_id: String) {
+    let injection = {
+        let state = app.state::<AppState>();
+        match rustic_app::hub::broker::wait_on_children(state.inner(), &task_id).await {
+            rustic_app::hub::broker::ParkOutcome::Resume(text) => text,
+            rustic_app::hub::broker::ParkOutcome::Abandoned => return,
+            rustic_app::hub::broker::ParkOutcome::Finished => {
+                let _ = app.emit(
+                    "agent-task-status",
+                    AgentStatusEvent {
+                        task_id: task_id.clone(),
+                        status: TaskStatus::Completed,
+                    },
+                );
+                return;
+            }
+        }
+    };
+
+    let app_for_resume = app.clone();
+    let task_for_resume = task_id.clone();
+    let resume = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build resume runtime: {e}"))?;
+        rt.block_on(async move {
+            let state = app_for_resume.state::<AppState>();
+            send_message(
+                app_for_resume.clone(),
+                state,
+                task_for_resume,
+                injection,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("hub resume panicked: {e}")));
+    if let Err(e) = resume {
+        tracing::error!(task = %task_id, error = %e, "hub auto-resume failed");
+    }
 }
 
 /// Waits for the next sub-agent event of a parked (WaitingOnSubagents) task,
@@ -2561,22 +2676,31 @@ async fn watch_subagents_and_resume(app: AppHandle, task_id: String) {
     // have resumed it already — its executor drains pending events itself.
     let still_waiting = {
         let state = app.state::<AppState>();
-        let mut agent = state.agent.lock_safe();
-        match agent.tasks.get_mut(&task_id) {
-            Some(t) if t.info.status == TaskStatus::WaitingOnSubagents => {
-                if event.is_none() {
-                    // Nothing running and nothing pending — finalize the park.
-                    t.info.status = TaskStatus::Completed;
-                }
-                true
-            }
-            _ => false,
-        }
+        let agent = state.agent.lock_safe();
+        matches!(agent.tasks.get(&task_id), Some(t) if t.info.status == TaskStatus::WaitingOnSubagents)
+    };
+    // A hub's child-task changes wait while it is parked on its own sub-agents
+    // and ride along on this resume (user decision: no separate wake).
+    let child_update = if still_waiting {
+        let state = app.state::<AppState>();
+        rustic_app::hub::broker::take_child_update(state.inner(), &task_id)
+    } else {
+        None
     };
 
     let Some(event) = event else {
+        if let Some(update) = child_update {
+            resume_parked_with(app, task_id, update).await;
+            return;
+        }
         if still_waiting {
             let state = app.state::<AppState>();
+            {
+                let mut agent = state.agent.lock_safe();
+                if let Some(t) = agent.tasks.get_mut(&task_id) {
+                    t.info.status = TaskStatus::Completed;
+                }
+            }
             if let Ok(db) = state.db.lock() {
                 let _ = db.update_task_status(&task_id, "Completed");
             }
@@ -2611,11 +2735,15 @@ async fn watch_subagents_and_resume(app: AppHandle, task_id: String) {
         .iter()
         .map(|a| a.agent_id.clone())
         .collect();
-    let injection = events
+    let mut injection = events
         .iter()
         .map(|e| e.format_injection(&still_running))
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(update) = child_update {
+        injection.push_str("\n\n");
+        injection.push_str(&update);
+    }
 
     tracing::info!(
         target: "rustic::subagent_resume",
@@ -2624,7 +2752,11 @@ async fn watch_subagents_and_resume(app: AppHandle, task_id: String) {
         still_running = still_running.len(),
         "auto-resuming task parked on sub-agents"
     );
+    resume_parked_with(app, task_id, injection).await;
+}
 
+/// Resumes a parked task with `injection` as its next message; marks it Failed if that fails.
+async fn resume_parked_with(app: AppHandle, task_id: String, injection: String) {
     // `send_message`'s future is not `Send` (it holds std guards across
     // awaits), so it can't be awaited directly inside this spawned task —
     // drive it to completion on a dedicated thread instead.
@@ -2769,6 +2901,7 @@ pub fn truncate_task_messages(
     task_id: String,
     keep_count: usize,
 ) -> Result<(), String> {
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state.inner(), &task_id);
     {
         let mut agent = state
             .agent
@@ -2809,6 +2942,7 @@ pub fn repair_task_history(
     error: String,
     flatten: Option<bool>,
 ) -> Result<RepairOutcome, String> {
+    rustic_app::host_ops::tasks::ensure_messages_loaded(state.inner(), &task_id);
     if flatten.unwrap_or(false) {
         let restarted = {
             let db = state.db.lock_safe();
@@ -3569,23 +3703,35 @@ pub fn clear_audio_input_config(state: State<'_, AppState>) -> Result<(), String
 /// gate. Takes effect on the NEXT `send_message` — the running Budget
 /// is constructed at ToolContext build time and doesn't hot-reload mid-
 /// turn (matches how plan-mode and other ai-config settings behave).
+/// Total cost and count of the tasks an all-projects chat started.
+#[tauri::command(async)]
+pub fn get_hub_children_cost(
+    state: State<'_, AppState>,
+    hub_task_id: String,
+) -> Result<serde_json::Value, String> {
+    rustic_app::hub::children_cost(state.inner(), &hub_task_id)
+}
+
 #[tauri::command]
 pub fn set_budget_settings(
     state: State<'_, AppState>,
     max_concurrent_streams: Option<usize>,
     daily_cost_ceiling_cents: Option<u64>,
     soft_turn_limit: Option<u32>,
+    max_hub_children: Option<usize>,
 ) -> Result<(), String> {
     let mut agent = state.agent.lock().map_err(|e| e.to_string())?;
     // Preserve fields the Budget panel doesn't own — the sub-agent cap
     // lives in the Sub Agent settings panel, so a save from the Budget
     // panel must not clobber it.
     let preserved_subagents = agent.ai_config.budget.max_concurrent_subagents;
+    let hub_cap = max_hub_children.or(agent.ai_config.budget.max_hub_children);
     agent.ai_config.budget = rustic_agent::budget::BudgetSettings {
         max_concurrent_streams,
         daily_cost_ceiling_cents,
         max_concurrent_subagents: preserved_subagents,
         soft_turn_limit,
+        max_hub_children: hub_cap,
     };
     persist_ai_config(&agent.ai_config, &state)?;
     Ok(())

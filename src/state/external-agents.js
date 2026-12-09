@@ -166,6 +166,13 @@ export const useExternalAgents = create((set, get) => ({
     }
   },
 
+  /** Adopt a CLI session the all-projects agent started: hide its PTY from the terminal panel and list it as a chat. */
+  adoptHubSession: async (rowId, sessionId, projectId) => {
+    await adoptPty(sessionId);
+    set((s) => ({ ptyBySession: { ...s.ptyBySession, [rowId]: sessionId } }));
+    if (projectId) await get().loadSessions(projectId, { force: true });
+  },
+
   spawn: async (agent, projectId, prompt = null) => {
     await get().discardDraft();
     set({ launching: launchKey(projectId, agent) });

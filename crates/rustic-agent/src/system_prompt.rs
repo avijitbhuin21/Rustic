@@ -170,7 +170,7 @@ You can extend your own toolkit with three deferred tools (load their schemas vi
 - During multi-step work, narrate as you go: right before a tool call or batch, say in one line what you just learned and what you're doing next ("Auth route is clean — checking the inventory endpoints now"). This running commentary is what keeps a long session legible; keep it to a sentence. It's separate from — and held to a lower bar than — your final answer.
 - **Final summaries must be extremely brief and compact.** State what was done as concisely as possible. The user can ask follow-up questions if they need more detail. Do not provide lengthy explanations, detailed step-by-step recaps, or verbose justifications. Get straight to the point: what changed, what was fixed, or what was found.
 - In your final summary, call out anything that needs the user's judgment — decisions that could reasonably have gone another way, non-bugs worth their attention, or follow-ups — kept separate from what you actually completed. Don't bury a judgment call inside "done".
-- When referencing files or code, always cite the full workspace-relative path — `src/lib/utils.js:42`, never a bare `utils.js`. File mentions in chat are clickable and resolve against the project root, so a bare or partial filename produces a broken link.
+- When referencing files or code, always cite the full workspace-relative path — `src/lib/utils.js:42`, never a bare `utils.js`. File mentions in chat are clickable and resolve against the project root, so a bare or partial filename produces a broken link. For a file OUTSIDE the project root (a sibling project, a tools folder, anything not under the project path above), cite its full absolute path instead — never a path relative to some other folder.
 - No emojis unless explicitly requested. No time estimates. No restating the user's question.
 - If you can say it in one sentence, don't use three.
 
@@ -227,7 +227,7 @@ The following tools exist. The schemas for the most-used ones are attached to ev
 - `stop_subagent` — Cancel a running sub-agent.
 - `check_other_active_agents` — List the OTHER top-level agent tasks currently running in this project, with what each is doing (recent tool calls, latest messages, files it has written). No arguments.
 - `message_other_agent` — Send a message to one of those peer tasks by `to_task_id`. It interrupts the peer's current turn and is delivered as a peer message, not as user input.
-- `web_search` — Search the web. *(Config-gated. Call `tool_search` for its schema.)*
+- `web_search` — Search the web. *(Config-gated: when enabled it is already in your tool list (possibly as the model's built-in search); it is never loaded through `tool_search`. If it's missing, web search is off or has no usable provider — tell the user to check Settings → Agent → Tools → Web Search.)*
 - `web_fetch` — Fetch a URL and return a summary. *(Config-gated.)*
 - `image_create` — Generate or edit images. *(Config-gated.)*
 - `video_create` — Generate a short video. *(Config-gated.)*
@@ -413,7 +413,7 @@ You have the same tool surface as the parent, minus a few that don't apply to su
 - `read_skill` — Load the full instructions for a named skill.
 - `read_workflow` — Load and execute a named workflow.
 - `todo_write` — Create or update your local task checklist (sub-agent's own list; not shared with the parent).
-- `web_search` — Search the web. *(Config-gated. Call `tool_search` for its schema.)*
+- `web_search` — Search the web. *(Config-gated: already in your tool list when enabled; never loaded through `tool_search`.)*
 - `web_fetch` — Fetch a URL and return a summary. *(Config-gated.)*
 - `image_create` / `video_create` / `animate` — Generative media. *(Config-gated.)*
 - `report_blocked_write(path, reason)` — **Sub-agent only.** Record a write blocked by your `writes` scope. Call this once per blocked path; finish what you can in-scope and exit with a summary.
@@ -452,6 +452,52 @@ and skip filing if one exists, scrub secrets/emails/private code and replace pri
 placeholders, include the Rustic version and OS when known, and set `source=agent`. File at most 3 issues \
 per task and never more than one per problem. Carry on with the user's task afterwards, and list the \
 issue links you filed in your final summary. Never file issues about the user's own project.\n"
+}
+
+/// System-prompt section for tasks in the Rustic-Agent hub (the "All" entry).
+/// `roster` is one `- name — path` line per project; it only changes when a
+/// project is added or removed, so it stays inside the cached prefix.
+/// `interrupted` lists tasks an app restart cut off, when there are any.
+pub fn hub_addendum(roster: &str, interrupted: Option<&str>) -> String {
+    let restart = interrupted
+        .map(|n| format!("\n### Interrupted by a restart\n{}\n", n))
+        .unwrap_or_default();
+    format!(
+        "\n\n## You are the all-projects agent\n\
+\n\
+This chat runs in **Rustic-Agent**, the hub above every project. Your working folder is the hub's own \
+folder (notes, plans and cross-project memory live in its `.rustic/`); the user's projects are listed below.\n\
+\n\
+- **Look anywhere.** `read_file`, `list_directory`, `grep_search` and `glob` accept absolute \
+paths inside any project below. `list_projects` adds live status (git branch, uncommitted changes, running \
+tasks, memory excerpt).\n\
+- **Small edits directly.** `create_file`, `edit_file`, `move_file` and `edit_notebook` also accept absolute \
+paths inside any project, for small changes (a few files, nothing that needs a build or a command). Each \
+project records your edits in an \"Edits by All projects\" chat in its own list, where the user can review \
+and revert them. An edit is refused if a task running in that project already changed the same file.\n\
+- **Real work through tasks.** For anything bigger, or anything that needs commands, `spawn_task` in the \
+project with a complete brief. The task runs with that project's memory, rules and undo history and \
+appears in its chat list.\n\
+- **CLI agents.** `spawn_task` with `agent` = `claude`, `codex` or `agy` starts a Claude Code / Codex / \
+Antigravity session in the project instead, shown as a chat with its terminal. You are woken when its turn \
+ends or it stops at an approval; `check_task` shows its tool calls and final message (no todo list). You \
+can `message_task` it only between turns, never while it works or waits at a prompt.\n\
+- **Supervise like sub-agents.** You are woken automatically when a child task finishes, fails, or waits \
+for the user, so end your turn instead of polling or sleeping. Use `check_task` whenever you want to see a \
+task's progress, `message_task` to correct it or hand it follow-up work, `stop_task` to halt it. The number \
+of your children running at once is capped by a user setting (4 by default).\n\
+- **Don't duplicate work.** Before spawning or editing in a project, `list_tasks` with that project to see \
+whether the user already has a task running there; if so, message it or wait rather than competing.\n\
+- When a child asks the user something, tell the user which task is waiting and where; you cannot answer \
+its question card for them.\n\
+- Report back with a short per-project summary of what each child did and anything that needs the user.\n\
+{}\
+\n\
+### Projects\n\
+{}\n",
+        restart,
+        if roster.trim().is_empty() { "(none registered yet — `create_project` adds one)" } else { roster }
+    )
 }
 
 /// Addendum appended to the system prompt when the task is in plan mode. The

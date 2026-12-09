@@ -30,7 +30,7 @@ import { BottomPanelHost } from '@/components/shell/bottom-panel-host';
 import { StatusBar } from '@/components/shell/status-bar';
 import AgentPanel from '@/components/agent/agent-panel';
 import { useLayout, SIDEBAR_PANELS } from '@/state/layout';
-import { useExplorer } from '@/state/explorer';
+import { useExplorer, HUB_PROJECT_ID } from '@/state/explorer';
 import { useGit } from '@/state/git';
 import { useAgent } from '@/state/agent';
 import { useEditor } from '@/state/editor';
@@ -73,6 +73,7 @@ function SettingsModal() {
 function useActiveProjectSync() {
   const activeProjectId = useExplorer((s) => s.activeProjectId);
   const projects = useExplorer((s) => s.projects);
+  const hubProject = useExplorer((s) => s.hubProject);
   const hasLoaded = useExplorer((s) => s.hasLoaded);
   const loadProjects = useExplorer((s) => s.loadProjects);
 
@@ -94,9 +95,12 @@ function useActiveProjectSync() {
   }, [hasLoaded, settingsLoaded, settingsFailed]);
 
   useEffect(() => {
-    const project = projects.find((p) => p.id === activeProjectId);
+    const hub = hubProject;
+    const project =
+      projects.find((p) => p.id === activeProjectId) ||
+      (hub && hub.id === activeProjectId ? hub : null);
     if (project) {
-      useGit.getState().setActiveProjectId(project.id);
+      if (project.id !== HUB_PROJECT_ID) useGit.getState().setActiveProjectId(project.id);
       useAgent.getState().setActiveProject({
         id: project.id,
         name: project.name,
@@ -125,7 +129,7 @@ function useActiveProjectSync() {
 
     useGit.getState().setActiveProjectId('');
     useAgent.getState().setActiveProject({ id: '', name: '', root: '' });
-  }, [activeProjectId, projects, hasLoaded]);
+  }, [activeProjectId, projects, hubProject, hasLoaded]);
 }
 
 // Drive the bottom panel's visibility based on whether there are any terminals.

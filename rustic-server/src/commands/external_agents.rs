@@ -28,10 +28,10 @@ use crate::context::ServerContext;
 /// Result of starting (or resuming) an external agent.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SpawnedAgent {
-    session_id: u64,
-    row_id: String,
-    label: String,
+pub(crate) struct SpawnedAgent {
+    pub(crate) session_id: u64,
+    pub(crate) row_id: String,
+    pub(crate) label: String,
 }
 
 pub async fn dispatch(
@@ -189,7 +189,10 @@ async fn launch(ctx: &ServerContext, target: SpawnTarget) -> Result<Value, ApiEr
     ok(spawned)
 }
 
-fn launch_blocking(ctx: &ServerContext, target: SpawnTarget) -> Result<SpawnedAgent, String> {
+pub(crate) fn launch_blocking(
+    ctx: &ServerContext,
+    target: SpawnTarget,
+) -> Result<SpawnedAgent, String> {
     let data_dir = ctx.data_dir();
     let shell = default_terminal_shell();
     let shell_kind = ShellKind::from_program(shell.as_deref());
@@ -222,6 +225,7 @@ fn launch_blocking(ctx: &ServerContext, target: SpawnTarget) -> Result<SpawnedAg
     };
 
     let session_id = info.id;
+    rustic_app::hub::broker::note_cli_spawn(&prep.row_id, session_id);
     let poll_buffer = Arc::clone(&buffer);
     spawn_output_reader(ctx.clone(), session_id, reader, buffer, emulator);
     spawn_session_monitor(ctx.clone(), session_id, child, false, info.pid);

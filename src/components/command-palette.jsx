@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Command,
   CommandDialog,
   CommandEmpty,
   CommandGroup,
@@ -200,6 +201,7 @@ export function CommandPalette() {
 
   return (
     <CommandDialog open={open} onOpenChange={(o) => setOpen(o, mode)} title={mode === 'files' ? 'Go to File' : 'Command Palette'}>
+      <Command shouldFilter={mode === 'commands'}>
       <CommandInput
         placeholder={mode === 'files' ? 'Type a file name…' : 'Type a command…'}
         value={query}
@@ -271,6 +273,7 @@ export function CommandPalette() {
           </>
         )}
       </CommandList>
+      </Command>
     </CommandDialog>
   );
 }

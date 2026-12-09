@@ -138,6 +138,198 @@ fn edit(rel: &str, old: &str, new: &str) -> Value {
     json!({ "path": rel, "old_string": old, "new_string": new })
 }
 
+mod hub_direct_edits {
+    use super::*;
+    use crate::task::hub_broker::{
+        HubAgents, HubProject, HubTask, HubTaskDetail, HubWriteTarget, SpawnTaskRequest,
+    };
+
+    const LEDGER: &str = "ledger-task";
+    const LEDGER_MSG: &str = "hub-msg~proj";
+
+    /// Fake broker: records edits of the other project under its own history,
+    /// or refuses every edit when `refuse` is set.
+    struct FakeHub {
+        root: PathBuf,
+        history: Arc<FileHistory>,
+        refuse: bool,
+        opened: Mutex<bool>,
+    }
+
+    impl HubAgents for FakeHub {
+        fn write_target(
+            &self,
+            _hub: &str,
+            _msg: Option<&str>,
+            _abs: &std::path::Path,
+        ) -> Result<HubWriteTarget, String> {
+            if self.refuse {
+                return Err("task t1 is running there and already edited it".into());
+            }
+            let mut opened = self.opened.lock().unwrap();
+            if !*opened {
+                self.history
+                    .open_snapshot(LEDGER_MSG, LEDGER)
+                    .map_err(|e| e.to_string())?;
+                *opened = true;
+            }
+            Ok(HubWriteTarget {
+                root: self.root.clone(),
+                history: self.history.clone(),
+                message_id: LEDGER_MSG.into(),
+                ledger_task_id: LEDGER.into(),
+            })
+        }
+        fn list_projects(&self) -> Vec<HubProject> {
+            Vec::new()
+        }
+        fn create_project(&self, _: &str, _: Option<&str>, _: bool) -> Result<HubProject, String> {
+            Err("n/a".into())
+        }
+        fn spawn_task(&self, _: &str, _: &SpawnTaskRequest) -> Result<HubTask, String> {
+            Err("n/a".into())
+        }
+        fn list_tasks(&self, _: &str, _: Option<&str>) -> Result<Vec<HubTask>, String> {
+            Ok(Vec::new())
+        }
+        fn check_task(&self, _: &str) -> Result<HubTaskDetail, String> {
+            Err("n/a".into())
+        }
+        fn message_task(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_task(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct HubHarness {
+        _dirs: Vec<tempfile::TempDir>,
+        ctx: ToolContext,
+        target: PathBuf,
+        history: Arc<FileHistory>,
+    }
+
+    /// A hub task context (own folder `hub/`) that can reach project `proj/`
+    /// holding `a.txt`, whose edits go to `proj`'s own history.
+    fn hub_harness(refuse: bool, with_broker: bool) -> HubHarness {
+        let cfg = tempfile::tempdir().unwrap();
+        let hub_dir = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let proj = proj_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(proj.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let db = Arc::new(Mutex::new(Database::in_memory().unwrap()));
+        {
+            let g = db.lock().unwrap();
+            g.conn()
+                .execute(
+                    "INSERT INTO projects (id, name, root_path) VALUES ('p', 'p', 'p')",
+                    [],
+                )
+                .unwrap();
+            g.conn()
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, status, provider_type, model)
+                     VALUES ('ledger-task', 'p', 'Edits', 'Completed', 'native', 'm')",
+                    [],
+                )
+                .unwrap();
+        }
+        let history = Arc::new(FileHistory::new(db, proj.clone(), cfg.path()).unwrap());
+
+        let (mut ctx, rx) = ToolContext::new_test(hub_dir.path().canonicalize().unwrap());
+        std::mem::forget(rx);
+        if !with_broker {
+            ctx.shared_permissions = crate::task::permissions::SharedPermissions::new(
+                crate::task::permissions::PermissionLevel::FullAuto,
+                false,
+            );
+        }
+        ctx.task_id = "hub-task".into();
+        ctx.extra_read_roots = Arc::new(vec![proj.clone()]);
+        if with_broker {
+            ctx.hub_agents = Some(Arc::new(FakeHub {
+                root: proj.clone(),
+                history: history.clone(),
+                refuse,
+                opened: Mutex::new(false),
+            }));
+        }
+        HubHarness {
+            _dirs: vec![cfg, hub_dir, proj_dir],
+            ctx,
+            target: proj.join("a.txt"),
+            history,
+        }
+    }
+
+    async fn read_then_edit(h: &HubHarness) -> ToolOutput {
+        let path = h.target.to_string_lossy().to_string();
+        let read = file_ops::execute("read_file", json!({ "path": path }), &h.ctx)
+            .await
+            .unwrap();
+        assert!(!read.is_error, "read_file: {}", read.content);
+        file_ops::execute("edit_file", edit(&path, "two", "TWO"), &h.ctx)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hub_edit_lands_in_target_history_and_reverts() {
+        let h = hub_harness(false, true);
+        let out = read_then_edit(&h).await;
+        assert!(!out.is_error, "edit_file: {}", out.content);
+        assert_eq!(std::fs::read_to_string(&h.target).unwrap(), "one\nTWO\n");
+
+        let net = h.history.list_task_net_changes(LEDGER).unwrap();
+        assert!(net.iter().any(|c| c.path == "a.txt"), "{net:?}");
+
+        // What `finish_hub_turn` does when the hub's turn ends.
+        h.history.record_final_state(LEDGER).unwrap();
+        let outcomes = h.history.revert_task(LEDGER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&h.target).unwrap(),
+            "one\ntwo\n",
+            "revert outcomes: {:?}",
+            outcomes
+                .iter()
+                .map(|o| format!("{:?}", o))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_hub_edit_leaves_file_untouched() {
+        let h = hub_harness(true, true);
+        let out = read_then_edit(&h).await;
+        assert!(out.is_error);
+        assert!(
+            out.content.starts_with("HUB_WRITE_REFUSED"),
+            "{}",
+            out.content
+        );
+        assert_eq!(std::fs::read_to_string(&h.target).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn non_hub_task_cannot_write_other_projects() {
+        let h = hub_harness(false, false);
+        let path = h.target.to_string_lossy().to_string();
+        let out = file_ops::execute("edit_file", edit(&path, "two", "TWO"), &h.ctx)
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("PATH_SCOPE_VIOLATION"),
+            "{}",
+            out.content
+        );
+        assert_eq!(std::fs::read_to_string(&h.target).unwrap(), "one\ntwo\n");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1 — the headline scenario, now with history attached
 // ---------------------------------------------------------------------------

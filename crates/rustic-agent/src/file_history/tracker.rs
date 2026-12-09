@@ -51,6 +51,18 @@ impl ForeignMarks {
     }
 }
 
+/// Writer id for the user's own editor saves.
+pub const USER_WRITER: &str = "__user__";
+
+/// Every live tracker, so an editor save can be marked in whichever project holds the file.
+fn live_histories() -> std::sync::MutexGuard<'static, Vec<std::sync::Weak<FileHistoryInner>>> {
+    static L: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<FileHistoryInner>>>> =
+        std::sync::OnceLock::new();
+    L.get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 #[derive(Default)]
 struct ForeignWrites {
     opened: u64,
@@ -215,17 +227,53 @@ impl FileHistory {
     ) -> Result<Self> {
         let shadow_root = config_dir.join("file-history").join("shadow");
         let shadow = ShadowSnapshot::for_worktree(&project_root, &shadow_root)?;
-        Ok(Self {
-            inner: Arc::new(FileHistoryInner {
-                db,
-                shadow,
-                project_root,
-                max_snapshots: 100,
-                accumulator,
-                pre_bash_trees: Mutex::new(std::collections::HashMap::new()),
-                foreign_writes: Mutex::new(ForeignWrites::default()),
-            }),
-        })
+        let inner = Arc::new(FileHistoryInner {
+            db,
+            shadow,
+            project_root,
+            max_snapshots: 100,
+            accumulator,
+            pre_bash_trees: Mutex::new(std::collections::HashMap::new()),
+            foreign_writes: Mutex::new(ForeignWrites::default()),
+        });
+        {
+            let mut live = live_histories();
+            live.retain(|w| w.strong_count() > 0);
+            live.push(Arc::downgrade(&inner));
+        }
+        Ok(Self { inner })
+    }
+
+    /// Whether `other` is a handle to the same tracker.
+    pub fn same_as(&self, other: &FileHistory) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// The user saved `abs_path` from the editor: no command sweep or open background window may credit it to a task.
+    pub fn note_user_save(abs_path: &Path) {
+        let histories: Vec<FileHistory> = live_histories()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .map(|inner| FileHistory { inner })
+            .collect();
+        for h in histories {
+            if let Ok(rel) = h.relativize(abs_path) {
+                h.note_foreign_write(USER_WRITER, &rel);
+            }
+        }
+    }
+
+    /// Mark `paths` as written by someone other than `task_id`, so its next sweep drops them.
+    pub(crate) fn mark_foreign_for_task(&self, task_id: &str, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut map = self.foreign_map();
+        let marks = map.tasks.entry(task_id.to_string()).or_default();
+        for p in paths {
+            marks.paths.insert(p.clone(), now);
+        }
     }
 
     /// Borrow the attached accumulator, if any.
@@ -1137,6 +1185,7 @@ impl FileHistory {
 
     /// Tell every other tracked task that `writer`'s edit tool is writing `rel_path`, so their command sweeps do not claim it.
     fn note_foreign_write(&self, writer: &str, rel_path: &str) {
+        super::background::note_write(self, writer, rel_path);
         let now = std::time::Instant::now();
         let mut map = self.foreign_map();
         for (task, marks) in map.tasks.iter_mut() {

@@ -5,6 +5,7 @@ pub mod cost;
 pub mod executor;
 pub mod file_lock;
 pub mod goal;
+pub mod hub_broker;
 pub mod peer_broker;
 pub mod permission_broker;
 pub mod permissions;
@@ -63,6 +64,9 @@ pub struct TaskInfo {
     /// The reason that came with `goal_status`.
     #[serde(default)]
     pub goal_reason: Option<String>,
+    /// Hub ("All projects") task that spawned this one; `None` when user-started.
+    #[serde(default)]
+    pub origin_task_id: Option<String>,
 }
 
 /// An `ask_user` call captured instead of executed because the host asked the
@@ -110,6 +114,16 @@ pub enum PermissionOp {
         server: Option<String>,
         /// The call's arguments as pretty JSON, shown in full.
         arguments: String,
+    },
+    /// The all-projects agent wants to start a task in a project or create a
+    /// project. Prompted in Ask/Auto-edit, skipped in FullAuto.
+    HubAction {
+        /// "spawn_task" | "create_project"
+        action: String,
+        /// One-line summary for the card title.
+        summary: String,
+        /// Full detail (project, prompt) shown untruncated.
+        detail: String,
     },
 }
 
@@ -171,6 +185,15 @@ impl PermissionOp {
                     None => format!("Call MCP tool {tool}"),
                 },
                 Some(arguments.clone()),
+            ),
+            PermissionOp::HubAction {
+                action,
+                summary,
+                detail,
+            } => (
+                format!("hub:{action}"),
+                summary.clone(),
+                Some(detail.clone()),
             ),
         }
     }

@@ -18,6 +18,14 @@ impl CompatibleProvider {
             provider_name: name,
         }
     }
+
+    /// Provider on the process-wide client (agent-runtime callers only).
+    pub fn shared(name: String) -> Self {
+        Self {
+            inner: OpenAiProvider::shared(),
+            provider_name: name,
+        }
+    }
 }
 
 #[async_trait]

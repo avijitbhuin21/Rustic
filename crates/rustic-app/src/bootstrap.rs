@@ -74,6 +74,8 @@ pub fn bootstrap(
     rustic_agent::seed_default_workflows();
 
     restore_projects(&state, emitter.clone());
+    crate::hub::broker::note_interrupted_children(&state, data_dir);
+    crate::hub::ensure_hub_project(&state, data_dir, emitter.clone());
 
     Ok(Bootstrapped {
         state,

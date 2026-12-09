@@ -320,8 +320,20 @@ pub fn hide_sentinels(text: &str) -> String {
                 && !l.trim_start().starts_with(SENTINEL_BEGIN)
                 && !l.trim_start().starts_with(SENTINEL_END)
         })
+        .map(strip_glued_end_marker)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `line` without an end marker glued to its tail. A line that exactly fills
+/// the terminal width leaves the cursor in the pending-wrap column, and
+/// ConPTY then drops the marker's leading newline, so the marker lands on
+/// the output line itself.
+fn strip_glued_end_marker(line: &str) -> &str {
+    match line.rfind(SENTINEL_END) {
+        Some(at) if at > 0 && is_end_marker_line(&line[at..]) => line[..at].trim_end(),
+        _ => line,
+    }
 }
 
 /// Readable scrollback for `read_terminal_output` from a raw pty tail, with every sentinel wrapper echo and marker line removed.
@@ -733,6 +745,17 @@ mod tests {
             "echo must not contain the literal marker"
         );
         assert!(hide_sentinels(&format!("$ {w}\n__RSTC_B_9\nhi\n__RSTC_E_9_0")).trim() == "hi");
+    }
+
+    #[test]
+    fn end_marker_glued_to_a_full_width_line_is_cut() {
+        let line =
+            "repro17-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456";
+        let shown = hide_sentinels(&format!("{line}__RSTC_E_1_0\n\nuser@host $"));
+        assert_eq!(shown.lines().next(), Some(line));
+        assert!(!shown.contains("RSTC"));
+        let mentions = "see __RSTC_E_ docs";
+        assert_eq!(hide_sentinels(mentions), mentions);
     }
 
     #[test]

@@ -1368,6 +1368,7 @@ pub fn apply_sync_archive_from(
 
     // 8. Reload projects into the workspace + restart watchers.
     bootstrap::restore_projects(state, emitter.clone());
+    crate::hub::ensure_hub_project(state, data_dir, emitter.clone());
 
     // Remember this sync generation (post-apply fingerprints, i.e. THIS
     // machine's mtimes) so the next sync can skip unchanged trees.
@@ -1508,6 +1509,7 @@ pub fn apply_project_archive_from(
         // there) and restart its watcher on the resolved root.
         import_synced_consents(state, &staging, &[(entry.clone(), target.clone())]);
         bootstrap::restore_projects(state, emitter.clone());
+        crate::hub::ensure_hub_project(state, data_dir, emitter.clone());
 
         reporter.stage("done", "sync complete", 1, 1);
         emitter.emit_json(

@@ -275,9 +275,13 @@ pub struct LanInner {
     /// Incoming pairing prompt per requesting device id → request id, so the
     /// requester can cancel it.
     pub pair_by_device: HashMap<String, String>,
-    /// Token minted when our pairing code for a device was shown; the pairing
-    /// request that follows must carry the same one or the codes won't match.
-    pub pair_tokens: HashMap<String, String>,
+    /// Requester side: the commit-reveal session behind the code shown for a
+    /// device; the pairing request that follows reveals its nonce.
+    pub pair_sessions: HashMap<String, PairSession>,
+    /// Listener side: unused commitments, keyed by pairing session id.
+    pub pair_commits: HashMap<String, PairCommit>,
+    /// Listener side: answers of shown pairing prompts, keyed by request id.
+    pub pair_outcomes: HashMap<String, PairOutcome>,
     /// Incoming transfer prompts per requesting device id → request ids.
     pub transfer_by_device: HashMap<String, Vec<String>>,
     /// Our outgoing pair / transfer-approval requests per target device, so
@@ -338,18 +342,73 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 6-digit code both sides display during pairing, derived from both
-/// certificate fingerprints (order-independent) and the requester's fresh
-/// pairing token. The token is known only to the requester and whoever
-/// received its request, so a third party that sends its own request in the
-/// requester's name cannot make the two screens agree. Not a defence against
-/// an active man-in-the-middle on an unpinned (URL) address, who sees the
-/// token and can search for a colliding one.
-pub fn pairing_code(a: &str, b: &str, token: &str) -> String {
+/// Version of the pairing handshake, reported by `/lan/info`. Version 2 is
+/// commit-then-reveal: `POST /lan/pair/commit` (listener commits to its
+/// nonce), `POST /lan/pair` (requester sends its nonce, listener reveals its
+/// own and shows the prompt), `POST /lan/pair/wait` (Accept/Decline).
+pub const PAIR_PROTOCOL: u64 = 2;
+
+/// How long a listener keeps an unused pairing commitment.
+pub const PAIR_COMMIT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Most unused commitments a listener holds at once (oldest dropped).
+pub const PAIR_COMMIT_MAX: usize = 64;
+
+/// Commitment to a pairing nonce, sent before the other side picks its own.
+pub fn pair_commitment(nonce: &str) -> String {
+    fingerprint(format!("rustic-pair-commit|{nonce}").as_bytes())
+}
+
+/// 6-digit code both sides display during pairing (commit-then-reveal, as
+/// in Bluetooth numeric comparison): derived from both certificate
+/// fingerprints (order-independent), the requester's nonce and the
+/// listener's nonce. The listener commits to its nonce before it sees the
+/// requester's, and reveals it only together with the user-visible prompt,
+/// so nobody, including a man-in-the-middle playing both ends, can steer
+/// the code offline: each attempt is a 1-in-10^6 guess that shows a prompt.
+pub fn pairing_code(a: &str, b: &str, nonce_r: &str, nonce_l: &str) -> String {
     let (x, y) = if a <= b { (a, b) } else { (b, a) };
-    let h = Sha256::digest(format!("{x}|{y}|{token}").as_bytes());
+    let h = Sha256::digest(format!("rustic-pair-v2|{x}|{y}|{nonce_r}|{nonce_l}").as_bytes());
     let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) % 1_000_000;
     format!("{n:06}")
+}
+
+/// Requester side: check the listener's revealed nonce against its earlier
+/// commitment and, if it matches, return the code to display.
+pub fn reveal_pairing_code(
+    my_fp: &str,
+    their_fp: &str,
+    nonce_r: &str,
+    commitment: &str,
+    nonce_l: &str,
+) -> Result<String, ()> {
+    if pair_commitment(nonce_l) != commitment {
+        return Err(());
+    }
+    Ok(pairing_code(my_fp, their_fp, nonce_r, nonce_l))
+}
+
+/// Requester-side state of a pairing whose code is on screen.
+#[derive(Clone, Debug)]
+pub struct PairSession {
+    /// Token the listener will present when calling us.
+    pub token: String,
+    /// The listener's prompt, answered through `POST /lan/pair/wait`.
+    pub request_id: String,
+}
+
+/// Listener-side commitment not yet used by a pairing request.
+#[derive(Clone, Debug)]
+pub struct PairCommit {
+    /// Our nonce; only its hash has been sent.
+    pub nonce: String,
+    pub at: std::time::Instant,
+}
+
+/// Listener-side outcome of a shown pairing prompt, collected by `/pair/wait`.
+pub struct PairOutcome {
+    pub at: std::time::Instant,
+    pub rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
 }
 
 /// 32 random bytes as hex, for pairing tokens.
@@ -932,16 +991,57 @@ mod tests {
 
     #[test]
     fn pairing_code_is_symmetric_and_six_digits() {
-        let a = pairing_code("aaa", "bbb", "t1");
-        assert_eq!(a, pairing_code("bbb", "aaa", "t1"));
+        let a = pairing_code("aaa", "bbb", "r1", "l1");
+        assert_eq!(a, pairing_code("bbb", "aaa", "r1", "l1"));
         assert_eq!(a.len(), 6);
         assert!(a.chars().all(|c| c.is_ascii_digit()));
-        assert_ne!(a, pairing_code("aaa", "ccc", "t1"));
+        assert_ne!(a, pairing_code("aaa", "ccc", "r1", "l1"));
         assert_ne!(
             a,
-            pairing_code("aaa", "bbb", "t2"),
+            pairing_code("aaa", "bbb", "r2", "l1"),
             "a different request shows a different code"
         );
+        assert_ne!(a, pairing_code("aaa", "bbb", "r1", "l2"));
+    }
+
+    #[test]
+    fn revealed_nonce_must_match_the_commitment() {
+        let commitment = pair_commitment("listener-nonce");
+        let ok = reveal_pairing_code("fpA", "fpB", "req-nonce", &commitment, "listener-nonce");
+        assert_eq!(
+            ok,
+            Ok(pairing_code("fpA", "fpB", "req-nonce", "listener-nonce"))
+        );
+        assert!(reveal_pairing_code("fpA", "fpB", "req-nonce", &commitment, "other").is_err());
+    }
+
+    /// A man-in-the-middle relays between A and B with its own fingerprint M
+    /// on each side. It must commit to its nonce toward A before learning A's
+    /// nonce, so it can't steer A's code to equal B's; grinding a new nonce
+    /// after the fact is rejected by the commitment check.
+    #[test]
+    fn mitm_cannot_steer_codes_after_committing() {
+        let (fp_a, fp_b, fp_m) = ("fpA", "fpB", "fpM");
+        // MITM ↔ B: MITM plays requester; B commits, then reveals.
+        let nonce_b = "b-nonce";
+        let code_b = pairing_code(fp_b, fp_m, "m-to-b", nonce_b);
+        // MITM → A: MITM plays listener and commits first.
+        let m_nonce = "m-committed";
+        let m_commit = pair_commitment(m_nonce);
+        let nonce_a = "a-nonce";
+        let code_a = reveal_pairing_code(fp_a, fp_m, nonce_a, &m_commit, m_nonce).unwrap();
+        // Having now seen A's nonce, try to find a nonce that makes the codes match.
+        let found = (0..200_000u32)
+            .map(|i| format!("grind-{i}"))
+            .find(|n| pairing_code(fp_a, fp_m, nonce_a, n) == code_b);
+        if let Some(n) = found {
+            assert!(
+                reveal_pairing_code(fp_a, fp_m, nonce_a, &m_commit, &n).is_err(),
+                "a nonce chosen after the commitment must be rejected"
+            );
+        }
+        // Without grinding, a match is only chance (1 in 10^6).
+        let _ = (code_a, code_b);
     }
 
     #[test]

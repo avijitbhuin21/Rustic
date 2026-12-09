@@ -148,6 +148,7 @@ pub fn list_tasks(state: &AppState, project_id: Option<&str>) -> Result<Vec<Task
                     goal_turns: row.goal_turns.max(0) as u32,
                     goal_status: row.goal_status.clone(),
                     goal_reason: row.goal_reason.clone(),
+                    origin_task_id: row.origin_task_id.clone(),
                 },
                 messages: Vec::new(),
                 permissions,
@@ -187,6 +188,75 @@ pub fn list_tasks(state: &AppState, project_id: Option<&str>) -> Result<Vec<Task
 
 const MESSAGE_DTO_CACHE_CAP: usize = 32;
 
+/// Parse persisted message rows into history, as the send path does.
+pub fn messages_from_rows(rows: &[rustic_db::models::MessageRow]) -> Vec<Message> {
+    rows.iter()
+        .map(|row| {
+            let role = match row.role.as_str() {
+                "user" => Role::User,
+                _ => Role::Assistant,
+            };
+            let content: Vec<ContentBlock> = serde_json::from_str(&row.content_json)
+                .unwrap_or_else(|_| {
+                    vec![ContentBlock::Text {
+                        text: row.content_json.clone(),
+                    }]
+                });
+            Message { role, content }
+        })
+        .collect()
+}
+
+/// Reload `task_id`'s history from the DB if it was evicted (or is cold and
+/// empty), so commands that read or mutate history in place see the real
+/// transcript. Takes the agent lock itself; call it before locking.
+pub fn ensure_messages_loaded(state: &AppState, task_id: &str) {
+    let needs = {
+        let mut agent = state.agent.lock_safe();
+        let evicted = agent.is_history_evicted(task_id);
+        let empty = agent
+            .tasks
+            .get(task_id)
+            .is_some_and(|t| t.messages.is_empty());
+        if !(evicted || empty) {
+            agent.touch_history(task_id);
+        }
+        evicted || empty
+    };
+    if !needs {
+        return;
+    }
+    let rows = state
+        .db
+        .lock_safe()
+        .get_messages_for_task(task_id)
+        .unwrap_or_default();
+    let restored = messages_from_rows(&rows);
+    let mut agent = state.agent.lock_safe();
+    if let Some(task) = agent.tasks.get_mut(task_id) {
+        if task.messages.is_empty() && !restored.is_empty() {
+            task.messages = restored;
+        }
+    }
+    agent.mark_history_loaded(task_id);
+}
+
+/// Drop idle chat histories beyond the most recent `LOADED_HISTORY_KEEP`.
+/// Cheap to call after every turn; logs what it evicted.
+pub fn evict_idle_histories(state: &AppState) {
+    let evicted = state
+        .agent
+        .lock_safe()
+        .evict_idle_histories(crate::state::LOADED_HISTORY_KEEP);
+    if !evicted.is_empty() {
+        let mut cache = message_dto_cache().lock_safe();
+        for id in &evicted {
+            cache.remove(id);
+        }
+        tracing::info!(target: "rustic::history", count = evicted.len(), "evicted idle chat histories from memory");
+    }
+}
+
 /// Per-task cache of slimmed in-memory transcripts, keyed by an exact history fingerprint.
 type DtoCache = Mutex<HashMap<String, (u64, Vec<MessageDto>)>>;
 
@@ -202,7 +272,14 @@ pub fn get_task_messages(state: &AppState, task_id: &str) -> Result<Vec<MessageD
         .into_iter()
         .collect();
     let mem_dtos: Option<Vec<MessageDto>> = {
-        let agent = state.agent.lock_safe();
+        let mut agent = state.agent.lock_safe();
+        if agent
+            .tasks
+            .get(task_id)
+            .is_some_and(|t| !t.messages.is_empty())
+        {
+            agent.touch_history(task_id);
+        }
         agent
             .tasks
             .get(task_id)
@@ -293,8 +370,219 @@ pub fn get_task_messages(state: &AppState, task_id: &str) -> Result<Vec<MessageD
         if let Some(task) = agent.tasks.get_mut(task_id) {
             task.messages = messages_for_cache;
         }
+        agent.mark_history_loaded(task_id);
     }
 
     let archived = state.read_db(|db| archived_history_dtos(db, task_id));
     Ok(merge_archived_history(archived, dtos))
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+    use rustic_db::models::{MessageRow, ProjectRow, TaskRow};
+
+    fn text(role: Role, s: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: s.into() }],
+        }
+    }
+
+    /// A state with `n` idle tasks t0..tn, each with two persisted and loaded messages, used in that order.
+    fn seeded(n: usize) -> AppState {
+        let state = AppState::new(rustic_db::Database::in_memory().unwrap());
+        state
+            .db
+            .lock_safe()
+            .insert_project(&ProjectRow {
+                id: "p".into(),
+                name: "p".into(),
+                root_path: "/tmp/p".into(),
+                created_at: "2026-01-01 00:00:00".into(),
+                settings_json: None,
+                sort_order: 0,
+            })
+            .unwrap();
+        for i in 0..n {
+            let id = format!("t{i}");
+            let msgs = vec![
+                text(Role::User, &format!("q{i}")),
+                text(Role::Assistant, &format!("a{i}")),
+            ];
+            {
+                let db = state.db.lock_safe();
+                db.insert_task(&TaskRow {
+                    id: id.clone(),
+                    project_id: "p".into(),
+                    title: id.clone(),
+                    status: "Completed".into(),
+                    provider_type: "Claude".into(),
+                    model: "m".into(),
+                    created_at: "2026-01-01 00:00:00".into(),
+                    updated_at: "2026-01-01 00:00:00".into(),
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    total_cache_read_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    turn_count: 0,
+                    harness_session_id: None,
+                    cost_json: None,
+                    thinking_tier: None,
+                    pinned: false,
+                    goal: None,
+                    goal_turns: 0,
+                    goal_status: None,
+                    goal_reason: None,
+                    origin_task_id: None,
+                })
+                .unwrap();
+                for (j, m) in msgs.iter().enumerate() {
+                    db.upsert_message(&MessageRow {
+                        id: format!("{id}-{j}"),
+                        task_id: id.clone(),
+                        role: if j == 0 { "user" } else { "assistant" }.into(),
+                        content_json: serde_json::to_string(&m.content).unwrap(),
+                        created_at: "2026-01-01 00:00:00".into(),
+                        sort_order: j as i64,
+                        turn_usage_json: None,
+                    })
+                    .unwrap();
+                }
+            }
+            let mut agent = state.agent.lock_safe();
+            agent.tasks.insert(
+                id.clone(),
+                AgentTask {
+                    info: TaskInfo {
+                        id: id.clone(),
+                        project_id: "p".into(),
+                        title: id.clone(),
+                        status: TaskStatus::Completed,
+                        provider_type: "Claude".into(),
+                        model: "m".into(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                        thinking_tier: None,
+                        pinned: false,
+                        goal: None,
+                        goal_turns: 0,
+                        goal_status: None,
+                        goal_reason: None,
+                        origin_task_id: None,
+                    },
+                    messages: msgs,
+                    permissions: rustic_agent::PermissionLevel::FullAuto,
+                    sensitive_files_allowed: false,
+                    is_plan_mode: false,
+                    shared_permissions: None,
+                    goal: rustic_agent::task::goal::new_goal_slot(),
+                    last_input_tokens: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                },
+            );
+            agent.mark_history_loaded(&id);
+        }
+        state
+    }
+
+    fn db_rows(state: &AppState, id: &str) -> Vec<String> {
+        state
+            .db
+            .lock_safe()
+            .get_messages_for_task(id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.content_json)
+            .collect()
+    }
+
+    #[test]
+    fn lru_keeps_the_ten_most_recent() {
+        let state = seeded(13);
+        state.agent.lock_safe().touch_history("t0");
+        evict_idle_histories(&state);
+        let agent = state.agent.lock_safe();
+        let loaded = agent
+            .tasks
+            .values()
+            .filter(|t| !t.messages.is_empty())
+            .count();
+        assert_eq!(loaded, crate::state::LOADED_HISTORY_KEEP);
+        assert_eq!(
+            agent.tasks["t0"].messages.len(),
+            2,
+            "recently touched t0 stays"
+        );
+        for id in ["t1", "t2", "t3"] {
+            assert!(agent.is_history_evicted(id), "{id} is among the oldest");
+        }
+    }
+
+    #[test]
+    fn active_and_parked_tasks_are_never_evicted() {
+        let state = seeded(12);
+        {
+            let mut agent = state.agent.lock_safe();
+            agent.tasks.get_mut("t0").unwrap().info.status = TaskStatus::Running;
+            agent.tasks.get_mut("t1").unwrap().info.status = TaskStatus::WaitingOnSubagents;
+            agent.tasks.get_mut("t2").unwrap().info.project_id =
+                rustic_core::workspace::project::HUB_PROJECT_ID.into();
+        }
+        assert_eq!(state.agent.lock_safe().evict_idle_histories(0).len(), 9);
+        let agent = state.agent.lock_safe();
+        for id in ["t0", "t1", "t2"] {
+            assert_eq!(agent.tasks[id].messages.len(), 2, "{id} kept");
+            assert!(!agent.is_history_evicted(id));
+        }
+    }
+
+    #[test]
+    fn evicted_history_reloads_before_mutation_and_db_is_untouched() {
+        let state = seeded(1);
+        let before = db_rows(&state, "t0");
+        assert_eq!(
+            state.agent.lock_safe().evict_idle_histories(0),
+            vec!["t0".to_string()]
+        );
+        assert!(state.agent.lock_safe().tasks["t0"].messages.is_empty());
+        assert!(state.agent.lock_safe().refuses_history_write("t0", 0));
+
+        // switch_model, truncate, repair and send all call this before touching history.
+        ensure_messages_loaded(&state, "t0");
+        {
+            let agent = state.agent.lock_safe();
+            assert!(!agent.is_history_evicted("t0"));
+            assert_eq!(
+                agent.tasks["t0"].messages.len(),
+                2,
+                "switch_model sees a non-initial chat"
+            );
+            assert!(!agent.refuses_history_write("t0", 0));
+        }
+        assert_eq!(db_rows(&state, "t0"), before, "reload never writes the DB");
+
+        state
+            .agent
+            .lock_safe()
+            .tasks
+            .get_mut("t0")
+            .unwrap()
+            .messages
+            .push(text(Role::User, "next"));
+        assert_eq!(
+            state.agent.lock_safe().tasks["t0"].messages.len(),
+            3,
+            "send appends after restored history"
+        );
+    }
+
+    #[test]
+    fn view_after_eviction_restores_and_clears_the_flag() {
+        let state = seeded(1);
+        state.agent.lock_safe().evict_idle_histories(0);
+        assert_eq!(get_task_messages(&state, "t0").unwrap().len(), 2);
+        let agent = state.agent.lock_safe();
+        assert!(!agent.is_history_evicted("t0"));
+        assert_eq!(agent.tasks["t0"].messages.len(), 2);
+    }
 }

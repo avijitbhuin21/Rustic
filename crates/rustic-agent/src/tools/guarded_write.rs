@@ -179,11 +179,8 @@ fn read_fresh(ctx: &ToolContext, abs_path: &Path) -> FreshFile {
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(|s| s.to_string());
 
-    let base = ctx
-        .file_history
-        .as_ref()
-        .zip(ctx.current_user_message_id.as_ref())
-        .and_then(|(history, message_id)| history.base_content(message_id, abs_path).ok())
+    let base = crate::tools::file_ops::history_route(ctx, abs_path)
+        .and_then(|(history, message_id, _)| history.base_content(&message_id, abs_path).ok())
         .flatten();
 
     let diverged = match (&base, &bytes) {

@@ -1,6 +1,7 @@
-// Unsaved editor buffers, keyed by tab id. Monaco remounts (and re-reads the
-// file from disk) whenever the user switches tabs, so without this cache any
-// unsaved edit was silently replaced by the on-disk content.
+// Unsaved editor buffers, keyed by tab id. Live edits are kept in each tab's
+// Monaco model (components/editor/tab-models.js); this cache is the fallback
+// for when the model is gone but the tab stays open (editor remount, e.g.
+// leaving a markdown tab's preview mode).
 import { useEditor } from '@/state/editor';
 
 const buffers = new Map();

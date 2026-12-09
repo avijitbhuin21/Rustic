@@ -244,6 +244,8 @@ pub fn build_router(host: HostRef, lan: LanState, legacy_root: bool) -> Result<R
         .route("/info", get(info))
         .route("/hello", post(hello))
         .route("/pair", post(pair))
+        .route("/pair/commit", post(pair_commit))
+        .route("/pair/wait", post(pair_wait))
         .route("/pair/cancel", post(pair_cancel))
         .route("/unpair", post(unpair))
         .route("/request", post(transfer_request))
@@ -340,7 +342,7 @@ async fn bind_listener() -> Result<tokio::net::TcpListener, String> {
 async fn info(State(ctx): State<Ctx>) -> Response {
     let inner = ctx.lan.lock();
     match inner.identity.as_ref() {
-        Some(id) => Json(json!({ "device_id": id.device_id, "name": id.device_name, "fingerprint": id.fingerprint, "version": super::app_version() })).into_response(),
+        Some(id) => Json(json!({ "device_id": id.device_id, "name": id.device_name, "fingerprint": id.fingerprint, "version": super::app_version(), "pair_protocol": super::PAIR_PROTOCOL })).into_response(),
         None => err(StatusCode::SERVICE_UNAVAILABLE, "local-network sync is off"),
     }
 }
@@ -427,6 +429,52 @@ async fn transfer_cancel(State(ctx): State<Ctx>, headers: HeaderMap) -> Response
     Json(json!({ "ok": true })).into_response()
 }
 
+/// `POST /lan/pair/commit` — commit to a fresh nonce before the requester
+/// picks its own; returns the commitment and the session it belongs to.
+async fn pair_commit(State(ctx): State<Ctx>) -> Response {
+    if let Some(r) = refuse_if_locked(&ctx) {
+        return r;
+    }
+    let (Ok(session), Ok(nonce)) = (super::random_token(), super::random_token()) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "no randomness");
+    };
+    let commitment = super::pair_commitment(&nonce);
+    {
+        let mut inner = ctx.lan.lock();
+        if inner.identity.is_none() {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "local-network sync is off");
+        }
+        prune_commits(&mut inner.pair_commits, std::time::Instant::now());
+        inner.pair_commits.insert(
+            session.clone(),
+            super::PairCommit {
+                nonce,
+                at: std::time::Instant::now(),
+            },
+        );
+    }
+    Json(json!({ "session": session, "commitment": commitment, "protocol": super::PAIR_PROTOCOL }))
+        .into_response()
+}
+
+/// Drop expired commitments and, past the cap, the oldest ones (keeping room for one more).
+fn prune_commits(
+    commits: &mut std::collections::HashMap<String, super::PairCommit>,
+    now: std::time::Instant,
+) {
+    commits.retain(|_, c| now.duration_since(c.at) < super::PAIR_COMMIT_TTL);
+    while commits.len() >= super::PAIR_COMMIT_MAX {
+        let Some(oldest) = commits
+            .iter()
+            .min_by_key(|(_, c)| c.at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        commits.remove(&oldest);
+    }
+}
+
 #[derive(Deserialize)]
 struct PairRequest {
     device_id: String,
@@ -434,10 +482,21 @@ struct PairRequest {
     fingerprint: String,
     /// Token THIS device will present when calling the requester.
     token: String,
+    /// Session from `/lan/pair/commit`.
+    session: String,
+    /// The requester's nonce, chosen after it saw our commitment.
+    nonce: String,
 }
 
-/// `POST /lan/pair` — ask the user here to Accept/Decline; on accept, both
-/// sides exchange tokens and pin each other's certificates.
+#[derive(Deserialize)]
+struct PairWait {
+    request_id: String,
+}
+
+/// `POST /lan/pair` — reveal our committed nonce, show the code prompt here,
+/// and return at once; the Accept/Decline answer is collected through
+/// `POST /lan/pair/wait`. On accept both sides exchange tokens and pin each
+/// other's certificates.
 async fn pair(
     State(ctx): State<Ctx>,
     remote: Option<axum::Extension<Remote>>,
@@ -447,10 +506,24 @@ async fn pair(
     if let Some(r) = refuse_if_locked(&ctx) {
         return r;
     }
-    if req.device_id.trim().is_empty() || req.fingerprint.trim().is_empty() || req.token.len() < 32
+    if req.device_id.trim().is_empty()
+        || req.fingerprint.trim().is_empty()
+        || req.token.len() < 32
+        || req.nonce.len() < 32
     {
         return err(StatusCode::BAD_REQUEST, "incomplete pairing request");
     }
+    let commit = {
+        let mut inner = ctx.lan.lock();
+        prune_commits(&mut inner.pair_commits, std::time::Instant::now());
+        inner.pair_commits.remove(&req.session)
+    };
+    let Some(commit) = commit else {
+        return err(
+            StatusCode::GONE,
+            "pairing session expired — start pairing again",
+        );
+    };
     let dir = match data_dir(&ctx) {
         Ok(d) => d,
         Err(r) => return r,
@@ -484,12 +557,62 @@ async fn pair(
         (id, request_id, rx)
     };
     tracing::info!(device = %req.device_id, name = %req.name, caller = ?caller, "peer: incoming pairing request — prompting the user");
-    let code = super::pairing_code(&my.fingerprint, &req.fingerprint, &req.token);
+    let code = super::pairing_code(&my.fingerprint, &req.fingerprint, &req.nonce, &commit.nonce);
     ctx.emit(
         "lan-pair-request",
         json!({ "request_id": request_id, "device_id": req.device_id, "name": req.name, "code": code, "replaces": replaces }),
     );
     ctx.host.request_attention();
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+    {
+        let mut inner = ctx.lan.lock();
+        let now = std::time::Instant::now();
+        inner
+            .pair_outcomes
+            .retain(|_, o| now.duration_since(o.at) < std::time::Duration::from_secs(300));
+        inner.pair_outcomes.insert(
+            request_id.clone(),
+            super::PairOutcome {
+                at: now,
+                rx: out_rx,
+            },
+        );
+    }
+    let task_ctx = ctx.clone();
+    let rid = request_id.clone();
+    tokio::spawn(async move {
+        let answer = finish_pair(task_ctx, req, my, rid, rx, caller, dir).await;
+        let _ = out_tx.send(answer);
+    });
+    Json(json!({ "request_id": request_id, "nonce": commit.nonce })).into_response()
+}
+
+/// `POST /lan/pair/wait` — the requester collects the Accept/Decline answer.
+async fn pair_wait(State(ctx): State<Ctx>, Json(req): Json<PairWait>) -> Response {
+    let outcome = ctx.lan.lock().pair_outcomes.remove(&req.request_id);
+    let Some(outcome) = outcome else {
+        return err(StatusCode::NOT_FOUND, "no such pairing request");
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(100), outcome.rx).await {
+        Ok(Ok(v)) => match v.get("error").and_then(|e| e.as_str()) {
+            Some(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            None => Json(v).into_response(),
+        },
+        _ => Json(json!({ "accepted": false })).into_response(),
+    }
+}
+
+/// Wait for the local Accept/Decline and, on accept, store the new peer;
+/// returns the JSON `/pair/wait` answers with.
+async fn finish_pair(
+    ctx: Ctx,
+    req: PairRequest,
+    my: super::Identity,
+    request_id: String,
+    rx: tokio::sync::oneshot::Receiver<bool>,
+    caller: Option<String>,
+    dir: std::path::PathBuf,
+) -> serde_json::Value {
     let accepted = matches!(
         tokio::time::timeout(std::time::Duration::from_secs(90), rx).await,
         Ok(Ok(true))
@@ -509,11 +632,11 @@ async fn pair(
     }
     tracing::info!(device = %req.device_id, accepted, "peer: pairing request answered");
     if !accepted {
-        return Json(json!({ "accepted": false })).into_response();
+        return json!({ "accepted": false });
     }
     let token_in = match super::random_token() {
         Ok(t) => t,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json!({ "error": e }),
     };
     let addr = caller.or_else(|| {
         ctx.lan
@@ -545,17 +668,16 @@ async fn pair(
         meta_view: false,
     };
     if let Err(e) = super::upsert_peer(&dir, peer) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        return json!({ "error": e });
     }
     ctx.emit("lan-peers-changed", json!({}));
-    Json(json!({
+    json!({
         "accepted": true,
         "device_id": my.device_id,
         "name": my.device_name,
         "fingerprint": my.fingerprint,
         "token": token_in,
-    }))
-    .into_response()
+    })
 }
 
 /// `POST /lan/request` — a paired device asks to push items here or pull

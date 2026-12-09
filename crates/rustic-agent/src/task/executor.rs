@@ -1,3 +1,4 @@
+use crate::config::WebSearchPlan;
 use crate::provider::{
     AiProvider, ContentBlock, Message, ProviderConfig, ProviderStreamEvent, Role, StopReason,
     StreamCallback, ToolDef,
@@ -10,6 +11,11 @@ use anyhow::Result;
 use futures::future::join_all;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+/// Whether this provider adapter can run `web_search` server-side.
+fn provider_has_native_web_search(provider_name: &str) -> bool {
+    matches!(provider_name, "Claude" | "Gemini" | "OpenAI")
+}
 
 /// Await `fut`, but bail out early the moment the task's cancel token flips to
 /// `true`. Returns `Some(output)` when the future finished normally and `None`
@@ -346,7 +352,7 @@ pub(crate) async fn gate_mcp_call(
 ///   without their own read deadline; when it fires, the abandoned
 ///   spawn_blocking closure may still hold the per-client mutex, so the
 ///   client is dropped from the manager WITHOUT touching that mutex.
-async fn call_mcp_tool(
+pub(crate) async fn call_mcp_tool(
     mcp: &Arc<std::sync::Mutex<crate::mcp::McpManager>>,
     tool_name: &str,
     tool_input: serde_json::Value,
@@ -918,20 +924,38 @@ impl TaskExecutor {
         let mut tool_defs = self
             .tools
             .definitions_for_host(&available_shells, fast_subagent_model.as_deref());
-        // web_search / web_fetch availability:
-        //   - Other providers gate web_search on the user's configured local
-        //     backend (Tavily/Brave) or an MCP server that supplies it, and
-        //     execute it client-side via `web_tools`.
-        //   - FreeBuff/codebuff has live web access of its own, so web_search is
-        //     ALWAYS offered (no Tavily/Brave key needed). When the model calls
-        //     it, `execute_builtin` routes to `freebuff_web_search` — a one-shot
-        //     tool-less codebuff chat that browses the web and returns results.
-        //     The tool is sent to codebuff as a plain `function`; codebuff
-        //     rejects the builtin `{"type":"web_search"}` server-tool form.
+        // web_search availability comes from the user's ordered provider
+        // chain (`WebSearchConfig::plan`): native server-side search when it
+        // comes first and the provider has it, else the client-side chain
+        // (`web_tools`), else no tool. FreeBuff/codebuff is the exception: it
+        // has live web access of its own, so web_search is ALWAYS offered and
+        // `execute_builtin` routes it to `freebuff_web_search`. The tool is
+        // sent to codebuff as a plain `function`; codebuff rejects the builtin
+        // `{"type":"web_search"}` server-tool form.
         let native_web_search = self.provider.name() == "FreeBuff";
+        let web_plan = if native_web_search {
+            None
+        } else {
+            let mcp_names: std::collections::HashSet<&str> = context
+                .mcp_tool_defs
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect();
+            Some(
+                context
+                    .tool_config
+                    .web_search
+                    .plan(provider_has_native_web_search(self.provider.name()), |t| {
+                        mcp_names.contains(t)
+                    }),
+            )
+        };
+        let turn_native_web_search = matches!(web_plan, Some(WebSearchPlan::Native));
+        let offer_web_search =
+            native_web_search || !matches!(web_plan, None | Some(WebSearchPlan::Off(_)));
         tool_defs.extend(crate::tools::web_tools::definitions_for(
             &context.tool_config,
-            native_web_search,
+            offer_web_search,
         ));
         tool_defs.extend(crate::tools::media_tools::definitions_for(
             &context.tool_config,
@@ -958,6 +982,11 @@ impl TaskExecutor {
         // and MCP defs are sorted by server id, the same order calls route by.
         let mut seen_names = std::collections::HashSet::new();
         tool_defs.retain(|td| seen_names.insert(td.name.clone()));
+
+        // Hub tools exist only for tasks the host gave a hub broker.
+        if context.hub_agents.is_none() {
+            tool_defs.retain(|td| !crate::tools::hub_tools::handles(&td.name));
+        }
 
         // Strip sub-agent-irrelevant tools when running as a sub-agent.
         // Pattern modelled on Claude Code's per-agent tool allowlist/denylist:
@@ -2262,6 +2291,9 @@ impl TaskExecutor {
                 let mut attempt_config = self.config.clone();
                 attempt_config.cancel_token = Some(Arc::clone(&per_attempt_cancel));
                 attempt_config.request_overrides = learned_overrides.clone();
+                if !native_web_search {
+                    attempt_config.web_search_enabled = turn_native_web_search;
+                }
 
                 let attempt_result = self
                     .provider

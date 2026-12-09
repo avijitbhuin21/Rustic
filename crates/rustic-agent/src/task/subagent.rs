@@ -339,7 +339,13 @@ pub struct SubagentRegistry {
     /// `escalate_question`. The child blocks on the receiver; the parent's
     /// next `send_message` to that agent resolves it.
     escalations: Mutex<HashMap<(String, String), tokio::sync::oneshot::Sender<String>>>,
+    /// Called with (parent_task_id, event) when a sub-agent fails or
+    /// escalates, so a host can tell supervisors above the parent (the hub).
+    observer: Mutex<Option<SubagentObserver>>,
 }
+
+/// Host callback for sub-agent failures and escalations.
+pub type SubagentObserver = Arc<dyn Fn(&str, &SubagentCompletionEvent) + Send + Sync>;
 
 impl SubagentRegistry {
     pub fn new() -> Arc<Self> {
@@ -348,7 +354,24 @@ impl SubagentRegistry {
             pending: Mutex::new(HashMap::new()),
             notifies: Mutex::new(HashMap::new()),
             escalations: Mutex::new(HashMap::new()),
+            observer: Mutex::new(None),
         })
+    }
+
+    /// Install the host callback run on every sub-agent failure or escalation.
+    pub fn set_observer(&self, observer: SubagentObserver) {
+        *self.observer.lock().unwrap_or_else(|p| p.into_inner()) = Some(observer);
+    }
+
+    fn observe(&self, parent_task_id: &str, event: &SubagentCompletionEvent) {
+        let observer = self
+            .observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(f) = observer {
+            f(parent_task_id, event);
+        }
     }
 
     /// Register a new sub-agent under a parent task.
@@ -479,15 +502,16 @@ impl SubagentRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((parent_task_id.to_string(), agent_id.to_string()), tx);
+        let event = SubagentCompletionEvent::Escalation {
+            agent_id: agent_id.to_string(),
+            question: question.to_string(),
+        };
         self.pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(parent_task_id.to_string())
             .or_default()
-            .push_back(SubagentCompletionEvent::Escalation {
-                agent_id: agent_id.to_string(),
-                question: question.to_string(),
-            });
+            .push_back(event.clone());
         if let Some(n) = self
             .notifies
             .lock()
@@ -496,6 +520,7 @@ impl SubagentRegistry {
         {
             n.notify_one();
         }
+        self.observe(parent_task_id, &event);
         Ok(rx)
     }
 
@@ -818,20 +843,24 @@ impl SubagentRegistry {
                 }
             }
         }
+        let event = SubagentCompletionEvent::Failed {
+            agent_id: agent_id.to_string(),
+            error,
+        };
         {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending
                 .entry(parent_task_id.to_string())
                 .or_default()
-                .push_back(SubagentCompletionEvent::Failed {
-                    agent_id: agent_id.to_string(),
-                    error,
-                });
+                .push_back(event.clone());
         }
-        let notifies = self.notifies.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(notify) = notifies.get(parent_task_id) {
-            notify.notify_one();
+        {
+            let notifies = self.notifies.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(notify) = notifies.get(parent_task_id) {
+                notify.notify_one();
+            }
         }
+        self.observe(parent_task_id, &event);
     }
 
     /// Returns all Running sub-agents for the given parent task.

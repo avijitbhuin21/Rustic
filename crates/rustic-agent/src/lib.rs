@@ -26,7 +26,8 @@ pub mod workspace;
 pub use config::{
     AiConfig, AudioInputConfig, MaxTokensKey, ModelCapabilities, ParamOverride, ProviderEntry,
     ProviderType, RequestParamOverrides, SourceControlConfig, SubagentConfig, ToolConfig,
-    WebFetchConfig, WebSearchBackend, WebSearchConfig,
+    WebFetchConfig, WebSearchBackend, WebSearchConfig, WebSearchPlan, WebSearchProviderKind,
+    WebSearchProviderSlot,
 };
 pub use file_history::{
     BaselineGate, BaselineState, CaptureOutcome, ChangeCallback, DirtyPathAccumulator, DirtySet,
@@ -55,9 +56,9 @@ pub use skills::{
     skill_body, SkillDef, SkillScope,
 };
 pub use system_prompt::{
-    build_project_tree_block, build_subagent_prompt, build_system_prompt, is_project_tree_block,
-    issue_reporting_addendum, models_from_providers, plan_mode_addendum, shell_env,
-    PROJECT_TREE_CLOSE, PROJECT_TREE_OPEN,
+    build_project_tree_block, build_subagent_prompt, build_system_prompt, hub_addendum,
+    is_project_tree_block, issue_reporting_addendum, models_from_providers, plan_mode_addendum,
+    shell_env, PROJECT_TREE_CLOSE, PROJECT_TREE_OPEN,
 };
 pub use task::condense::{
     is_condense_artifact_blocks, is_condense_artifact_json, is_condense_artifact_values,
@@ -67,6 +68,10 @@ pub use task::cost::{
 };
 pub use task::executor::TaskExecutor;
 pub use task::file_lock::FileLockRegistry;
+pub use task::hub_broker::{
+    format_manager_message, hub_status_is_active, HubAgents, HubProject, HubTask, HubTaskDetail,
+    HubWriteTarget, SpawnTaskRequest, HUB_CHILD_UPDATE_PREFIX, MANAGER_MESSAGE_PREFIX,
+};
 pub use task::peer_broker::{
     format_peer_message, parse_peer_message_origin, peer_info_from_history, peer_status_is_active,
     peer_status_str, unreplied_inbound_peer_messages, InboundPeerMessage, PeerAgentInfo,

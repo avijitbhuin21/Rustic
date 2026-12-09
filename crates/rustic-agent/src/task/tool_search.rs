@@ -25,6 +25,14 @@ pub const ALWAYS_ON: &[&str] = &[
     "tool_search",
     "check_other_active_agents",
     "message_other_agent",
+    // Hub-only (stripped for every other task), so always-on costs nothing elsewhere.
+    "list_projects",
+    "create_project",
+    "spawn_task",
+    "list_tasks",
+    "check_task",
+    "message_task",
+    "stop_task",
 ];
 
 pub fn is_always_on(name: &str) -> bool {
@@ -123,6 +131,34 @@ pub fn directory_line(def: &ToolDef) -> String {
     format!("- `{}` — {}", def.name, short.trim())
 }
 
+/// When a query asks for `web_search` (always-on, so never in the deferred
+/// table), explain whether it is available and why not (tracker #39).
+fn web_search_hint(query: &str, context: &ToolContext) -> String {
+    let q = query.to_lowercase();
+    if !(q.contains("web_search") || q.contains("web search") || q.contains("websearch")) {
+        return String::new();
+    }
+    let names: std::collections::HashSet<&str> = context
+        .mcp_tool_defs
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    match context
+        .tool_config
+        .web_search
+        .plan(false, |t| names.contains(t))
+    {
+        crate::config::WebSearchPlan::Off(why) => format!(
+            "\nNote: `web_search` is not a deferred tool and is NOT available in this \
+             session: {}. Tell the user; `web_fetch` only works on known URLs.",
+            why
+        ),
+        _ => "\nNote: `web_search` is not a deferred tool. When enabled it is already in \
+              your tool list (possibly as the model's built-in search) — call it directly."
+            .to_string(),
+    }
+}
+
 /// Resolves a `query` to deferred tool schemas and marks them loaded on the task context.
 /// Returns `{ loaded: [...], tools: [...] }` — executor reads `loaded` to include schemas next turn.
 pub async fn execute(params: Value, context: &ToolContext) -> Result<ToolOutput> {
@@ -153,10 +189,12 @@ pub async fn execute(params: Value, context: &ToolContext) -> Result<ToolOutput>
     let table = deferred_table(context);
     if table.is_empty() {
         return Ok(ToolOutput {
-            content: "tool_search: no deferred tools are currently registered. The \
-                      always-on set already includes everything available — call those \
-                      tools directly."
-                .into(),
+            content: format!(
+                "tool_search: no deferred tools are currently registered. The \
+                 always-on set already includes everything available — call those \
+                 tools directly.{}",
+                web_search_hint(&query, context)
+            ),
             is_error: false,
             attachments: Vec::new(),
         });
@@ -194,9 +232,10 @@ pub async fn execute(params: Value, context: &ToolContext) -> Result<ToolOutput>
                 content: format!(
                     "tool_search: no deferred tool matched `{}`. Use a free-text query \
                      (e.g. `tool_search({{ \"query\": \"worktree\" }})`) to discover \
-                     names first.{}",
+                     names first.{}{}",
                     query,
-                    suggestion_line(&pool)
+                    suggestion_line(&pool),
+                    web_search_hint(&query, context)
                 ),
                 is_error: true,
                 attachments: Vec::new(),
@@ -228,9 +267,10 @@ pub async fn execute(params: Value, context: &ToolContext) -> Result<ToolOutput>
             return Ok(ToolOutput {
                 content: format!(
                     "tool_search: nothing matched `{}`. Try a different keyword or read \
-                     the deferred-tool directory in your system prompt for available names.{}",
+                     the deferred-tool directory in your system prompt for available names.{}{}",
                     query,
-                    suggestion_line(&suggestions)
+                    suggestion_line(&suggestions),
+                    web_search_hint(&query, context)
                 ),
                 is_error: false,
                 attachments: Vec::new(),

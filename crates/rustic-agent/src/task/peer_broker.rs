@@ -408,6 +408,7 @@ mod tests {
             goal_turns: 0,
             goal_status: None,
             goal_reason: None,
+            origin_task_id: None,
         }
     }
 

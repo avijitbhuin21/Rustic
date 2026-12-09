@@ -10,6 +10,7 @@
 
 pub mod agent_chat;
 pub mod agent_config;
+pub mod agent_hub;
 pub mod agent_peers;
 pub mod browser;
 pub mod editor;

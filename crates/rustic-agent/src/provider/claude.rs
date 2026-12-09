@@ -30,6 +30,13 @@ impl ClaudeProvider {
             client: super::provider_http_client(),
         }
     }
+
+    /// Provider on the process-wide client (agent-runtime callers only).
+    pub fn shared() -> Self {
+        Self {
+            client: super::shared_provider_client(),
+        }
+    }
 }
 
 /// Models that accept `thinking: {type: "adaptive"}`. Opus 4.7 *only* accepts
@@ -225,7 +232,7 @@ impl AiProvider for ClaudeProvider {
         let mut saw_web_fetch = false;
         for t in super::sorted_tools(tools) {
             match t.name.as_str() {
-                "web_search" => {
+                "web_search" if config.web_search_enabled => {
                     saw_web_search = true;
                 }
                 "web_fetch" => {

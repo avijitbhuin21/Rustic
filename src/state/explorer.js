@@ -20,6 +20,21 @@ function samePath(a, b) {
 // strip it from any list shown in the file explorer / search scope dropdown.
 const GLOBAL_PROJECT_ID = '__global__';
 
+// The "Rustic-Agent" hub behind the agent panel's "All" entry
+// (rustic_core::workspace::project::HUB_PROJECT_ID). Kept out of `projects`
+// so search scopes, SCM and drag-reorder never see it; exposed as `hubProject`.
+export const HUB_PROJECT_ID = '__rustic_agent__';
+
+/** Whether `id` is the Rustic-Agent hub project. */
+export function isHubProject(id) {
+  return id === HUB_PROJECT_ID;
+}
+
+/** Workspace projects plus the hub, for lookups by id. */
+export function allProjectsWithHub(state) {
+  return state.hubProject ? [state.hubProject, ...state.projects] : state.projects;
+}
+
 /// Case-insensitive alphabetical order by project name (root folder as a fallback).
 function sortProjectsByName(list) {
   const key = (p) => String(p?.name || p?.root_path || '').toLowerCase();
@@ -52,6 +67,7 @@ function orderProjects(list) {
 
 export const useExplorer = create((set, get) => ({
   projects: [],
+  hubProject: null,
   activeProjectId: null,
   loading: false,
   error: null,
@@ -128,11 +144,16 @@ export const useExplorer = create((set, get) => ({
     set({ loading: true, error: null });
     try {
       const raw = await invoke('list_projects');
-      const projects = orderProjects(raw.filter((p) => p.id !== GLOBAL_PROJECT_ID));
+      const hubProject = raw.find((p) => p.id === HUB_PROJECT_ID) || null;
+      const projects = orderProjects(
+        raw.filter((p) => p.id !== GLOBAL_PROJECT_ID && p.id !== HUB_PROJECT_ID),
+      );
       const currentActive = get().activeProjectId;
-      const activeStillValid = projects.some((p) => p.id === currentActive);
+      const activeStillValid =
+        projects.some((p) => p.id === currentActive) || (hubProject && currentActive === HUB_PROJECT_ID);
       set({
         projects,
+        hubProject,
         activeProjectId: activeStillValid ? currentActive : (projects[0]?.id ?? null),
         loading: false,
         hasLoaded: true,

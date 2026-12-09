@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo } from 'react';
-import { Loader2, Play, Square, Trash2 } from 'lucide-react';
+import { Layers, Loader2, Play, Square, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { openHubParent } from '@/lib/hub-nav';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { confirm } from '@/components/confirm-dialog';
 import { useExternalAgents, launchKey } from '@/state/external-agents';
@@ -211,6 +212,20 @@ export function CliSessionRow({ row, active }) {
       <span className="min-w-0 flex-1 truncate text-foreground/90">
         {row.title || `${agentLabel(row.agent)} session`}
       </span>
+      {row.origin_task_id && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openHubParent(row.origin_task_id);
+          }}
+          title="Started by the all-projects agent: open that chat"
+          className="flex shrink-0 items-center gap-0.5 rounded px-1 text-[10px] text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+        >
+          <Layers className="size-2.5" />
+          All
+        </button>
+      )}
       {relative && (
         <span className="shrink-0 select-none text-[10px] tabular-nums text-muted-foreground/70 group-hover/session:hidden">
           {relative}

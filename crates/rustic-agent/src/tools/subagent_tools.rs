@@ -110,30 +110,30 @@ pub(crate) fn provider_for_subagent(
 ) -> Arc<dyn AiProvider> {
     if let Some(pt) = provider_type {
         if pt == "Claude" {
-            return Arc::new(ClaudeProvider::new());
+            return Arc::new(ClaudeProvider::shared());
         } else if pt == "OpenAi" {
-            return Arc::new(OpenAiProvider::new());
+            return Arc::new(OpenAiProvider::shared());
         } else if pt == "Gemini" {
-            return Arc::new(GeminiProvider::new());
+            return Arc::new(GeminiProvider::shared());
         } else if pt == "FreeBuff" {
             return Arc::new(FreeBuffProvider::new());
         } else if pt == "Compatible" || pt.starts_with("Compatible:") || pt == "OpenRouter" {
-            return Arc::new(CompatibleProvider::new(pt.to_string()));
+            return Arc::new(CompatibleProvider::shared(pt.to_string()));
         }
     }
     // No provider type available — fall back to guessing from the model id.
     let model_lower = model.to_lowercase();
     if model_lower.starts_with("claude") {
-        Arc::new(ClaudeProvider::new())
+        Arc::new(ClaudeProvider::shared())
     } else if model_lower.starts_with("gpt")
         || model_lower.starts_with("o1")
         || model_lower.starts_with("o3")
     {
-        Arc::new(OpenAiProvider::new())
+        Arc::new(OpenAiProvider::shared())
     } else if model_lower.starts_with("gemini") {
-        Arc::new(GeminiProvider::new())
+        Arc::new(GeminiProvider::shared())
     } else {
-        Arc::new(CompatibleProvider::new("Compatible".to_string()))
+        Arc::new(CompatibleProvider::shared("Compatible".to_string()))
     }
 }
 
@@ -696,27 +696,34 @@ async fn send_message(params: Value, context: &ToolContext) -> Result<ToolOutput
             attachments: Vec::new(),
         });
     }
+    Ok(deliver_to_subagent(
+        &context.subagent_registry,
+        &context.task_id,
+        agent_id,
+        content,
+    ))
+}
+
+/// Deliver `content` to sub-agent `agent_id` of `parent`: answers a pending escalation, else queues it.
+pub(crate) fn deliver_to_subagent(
+    registry: &crate::task::subagent::SubagentRegistry,
+    parent: &str,
+    agent_id: &str,
+    content: &str,
+) -> ToolOutput {
     // A pending escalation takes priority: the child is BLOCKED inside its
     // escalate_question call, so the message is delivered as the answer
     // (the inbox would only be drained at the next turn boundary, which
     // never comes while the child is blocked).
-    if context
-        .subagent_registry
-        .has_pending_escalation(&context.task_id, agent_id)
-    {
-        return Ok(
-            if context.subagent_registry.answer_escalation(
-                &context.task_id,
+    if registry.has_pending_escalation(parent, agent_id) {
+        return if registry.answer_escalation(parent, agent_id, content.to_string()) {
+            registry.record_orchestrator_message(
+                parent,
                 agent_id,
-                content.to_string(),
-            ) {
-                context.subagent_registry.record_orchestrator_message(
-                    &context.task_id,
-                    agent_id,
-                    crate::task::subagent::InboxKind::User,
-                    content,
-                );
-                ToolOutput {
+                crate::task::subagent::InboxKind::User,
+                content,
+            );
+            ToolOutput {
                 content: format!(
                     "Answer delivered to sub-agent `{}`'s pending escalation — it resumes immediately.",
                     agent_id
@@ -724,8 +731,8 @@ async fn send_message(params: Value, context: &ToolContext) -> Result<ToolOutput
                 is_error: false,
                 attachments: Vec::new(),
             }
-            } else {
-                ToolOutput {
+        } else {
+            ToolOutput {
                 content: format!(
                     "Sub-agent `{}` stopped waiting for the escalation answer (timed out or exited). \
                      Message NOT delivered.",
@@ -734,36 +741,35 @@ async fn send_message(params: Value, context: &ToolContext) -> Result<ToolOutput
                 is_error: true,
                 attachments: Vec::new(),
             }
-            },
-        );
+        };
     }
-    match context.subagent_registry.push_inbox(
-        &context.task_id,
+    match registry.push_inbox(
+        parent,
         agent_id,
         crate::task::subagent::InboxKind::User,
         content.to_string(),
     ) {
         Ok(()) => {
-            context.subagent_registry.record_orchestrator_message(
-                &context.task_id,
+            registry.record_orchestrator_message(
+                parent,
                 agent_id,
                 crate::task::subagent::InboxKind::User,
                 content,
             );
-            Ok(ToolOutput {
+            ToolOutput {
                 content: format!(
                     "Message queued for sub-agent `{}`. It will see your message at its next turn boundary.",
                     agent_id
                 ),
                 is_error: false,
                 attachments: Vec::new(),
-            })
+            }
         }
-        Err(err) => Ok(ToolOutput {
+        Err(err) => ToolOutput {
             content: err,
             is_error: true,
             attachments: Vec::new(),
-        }),
+        },
     }
 }
 
@@ -820,17 +826,32 @@ async fn stop_subagent(params: Value, context: &ToolContext) -> Result<ToolOutpu
         });
     }
     let reason = params["reason"].as_str().unwrap_or("").trim();
+    Ok(stop_one_subagent(
+        &context.subagent_registry,
+        &context.task_id,
+        agent_id,
+        reason,
+    ))
+}
+
+/// Signal sub-agent `agent_id` of `parent` to stop, queueing `reason` (if any) as a final nudge.
+pub(crate) fn stop_one_subagent(
+    registry: &crate::task::subagent::SubagentRegistry,
+    parent: &str,
+    agent_id: &str,
+    reason: &str,
+) -> ToolOutput {
     if !reason.is_empty() {
-        let _ = context.subagent_registry.push_inbox(
-            &context.task_id,
+        let _ = registry.push_inbox(
+            parent,
             agent_id,
             crate::task::subagent::InboxKind::Nudge,
             format!("STOP requested by orchestrator. Reason: {reason}. Wrap up with whatever you've completed."),
         );
     }
-    let signalled = context.subagent_registry.cancel(&context.task_id, agent_id);
+    let signalled = registry.cancel(parent, agent_id);
     if signalled {
-        Ok(ToolOutput {
+        ToolOutput {
             content: format!(
                 "Stop signal sent to sub-agent `{}`. It will exit at the next safe boundary (after \
                  the current tool batch).",
@@ -838,9 +859,9 @@ async fn stop_subagent(params: Value, context: &ToolContext) -> Result<ToolOutpu
             ),
             is_error: false,
             attachments: Vec::new(),
-        })
+        }
     } else {
-        Ok(ToolOutput {
+        ToolOutput {
             content: format!(
                 "Could not stop `{}` — either no such sub-agent or it had no cancel token wired \
                  (this can happen for sub-agents spawned before P1.6).",
@@ -848,7 +869,7 @@ async fn stop_subagent(params: Value, context: &ToolContext) -> Result<ToolOutpu
             ),
             is_error: true,
             attachments: Vec::new(),
-        })
+        }
     }
 }
 
@@ -910,19 +931,29 @@ async fn check_subagent(params: Value, context: &ToolContext) -> Result<ToolOutp
         .filter(|n| *n > 0)
         .map(|n| n as usize)
         .unwrap_or(10);
+    Ok(render_subagent_check(
+        &context.subagent_registry,
+        &context.task_id,
+        agent_id,
+        tail,
+        "under this task. Call `list_subagents` to see valid ids.",
+    ))
+}
 
-    let Some(readout) = context
-        .subagent_registry
-        .read_activity(&context.task_id, agent_id)
-    else {
-        return Ok(ToolOutput {
-            content: format!(
-                "No sub-agent `{}` under this task. Call `list_subagents` to see valid ids.",
-                agent_id
-            ),
+/// Status line plus the last `tail` activity entries of sub-agent `agent_id` of `parent`.
+pub(crate) fn render_subagent_check(
+    registry: &crate::task::subagent::SubagentRegistry,
+    parent: &str,
+    agent_id: &str,
+    tail: usize,
+    missing_hint: &str,
+) -> ToolOutput {
+    let Some(readout) = registry.read_activity(parent, agent_id) else {
+        return ToolOutput {
+            content: format!("No sub-agent `{}` {}", agent_id, missing_hint),
             is_error: true,
             attachments: Vec::new(),
-        });
+        };
     };
 
     use crate::task::subagent::{ActivityKind, SubagentStatus};
@@ -946,11 +977,11 @@ async fn check_subagent(params: Value, context: &ToolContext) -> Result<ToolOutp
 
     if readout.activity.is_empty() {
         out.push_str("\nNo recorded activity yet — sub-agent hasn't started streaming.\n");
-        return Ok(ToolOutput {
+        return ToolOutput {
             content: out,
             is_error: false,
             attachments: Vec::new(),
-        });
+        };
     }
 
     let total = readout.total_activity;
@@ -972,11 +1003,11 @@ async fn check_subagent(params: Value, context: &ToolContext) -> Result<ToolOutp
         out.push_str(&format!("\n#{} [{}]\n{}\n", i + 1, kind_str, entry.content));
     }
 
-    Ok(ToolOutput {
+    ToolOutput {
         content: out,
         is_error: false,
         attachments: Vec::new(),
-    })
+    }
 }
 
 async fn report_blocked_write(params: Value, context: &ToolContext) -> Result<ToolOutput> {
@@ -1515,6 +1546,7 @@ async fn spawn_subagent_inner(
     let model_for_result = model.clone();
     let child_loaded_deferred_tools = Arc::clone(&context.loaded_deferred_tools);
     let child_workspace_registry = Arc::clone(&context.workspace_registry);
+    let child_extra_read_roots = Arc::clone(&context.extra_read_roots);
 
     let spawn_dispatch_start = std::time::Instant::now();
     tokio::spawn(async move {
@@ -1670,6 +1702,11 @@ async fn spawn_subagent_inner(
             // Peer coordination belongs to the host task: a sub-agent that
             // messaged a peer would act behind its own orchestrator's back.
             peer_agents: None,
+            // Managing other tasks is the hub task's job; reading the other
+            // projects it can already see is fine for its helpers.
+            hub_agents: None,
+            extra_read_roots: child_extra_read_roots,
+            hub_write_targets: Arc::default(),
             is_plan_mode: child_is_plan_mode,
             budget: child_budget,
             ask_user_broker: child_ask_user_broker,

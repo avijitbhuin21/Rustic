@@ -169,6 +169,118 @@ pub(crate) fn resolve_with_scope(
     }
 }
 
+/// `resolve_with_scope` for write tools. A hub task may also write a file
+/// inside another registered project by absolute path; the hub broker checks
+/// that no running task there already edited it and opens that project's
+/// file-history record, which [`history_route`] then uses for the capture.
+pub(crate) async fn resolve_for_write(
+    context: &ToolContext,
+    rel_path: &str,
+) -> std::result::Result<std::path::PathBuf, ToolOutput> {
+    // Hub tasks route other-project paths through the broker even when the
+    // grant-all waiver would accept them, so the edit still lands in that
+    // project's history.
+    let in_own_project = resolve_within_project(&context.project_root, rel_path).is_ok();
+    let (violation, waived) = match resolve_with_scope(context, rel_path) {
+        Err(out) if out.content.starts_with("PATH_SCOPE_VIOLATION") => (out, None),
+        Ok(p) if in_own_project || context.hub_agents.is_none() => return Ok(p),
+        Ok(p) => (
+            ToolOutput {
+                content: format!("PATH_SCOPE_VIOLATION: {rel_path} is outside the project."),
+                is_error: true,
+                attachments: Vec::new(),
+            },
+            Some(p),
+        ),
+        other => return other,
+    };
+    let Some(hub) = context.hub_agents.clone() else {
+        return Err(violation);
+    };
+    let Some(abs) = context
+        .extra_read_roots
+        .iter()
+        .find_map(|root| resolve_within_project(root, rel_path).ok())
+    else {
+        return waived.ok_or(violation);
+    };
+    let hub_task = context.task_id.clone();
+    let hub_message = context.current_user_message_id.clone();
+    let abs_for_hub = abs.clone();
+    let target = tokio::task::spawn_blocking(move || {
+        hub.write_target(&hub_task, hub_message.as_deref(), &abs_for_hub)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+    match target {
+        Ok(t) => {
+            let mut cache = context
+                .hub_write_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.retain(|x| x.root != t.root);
+            cache.push(t);
+            Ok(abs)
+        }
+        Err(e) => Err(ToolOutput {
+            content: format!("HUB_WRITE_REFUSED: {e}"),
+            is_error: true,
+            attachments: Vec::new(),
+        }),
+    }
+}
+
+/// File history, snapshot key and event task an edit of `abs_path` records
+/// under: a hub write target for files in another project, else the task's own.
+pub(crate) fn history_route(
+    ctx: &ToolContext,
+    abs_path: &std::path::Path,
+) -> Option<(
+    std::sync::Arc<crate::file_history::FileHistory>,
+    String,
+    String,
+)> {
+    let targets = ctx
+        .hub_write_targets
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(t) = targets.iter().find(|t| {
+        abs_path.starts_with(&t.root)
+            || t.root
+                .canonicalize()
+                .map(|c| abs_path.starts_with(c))
+                .unwrap_or(false)
+    }) {
+        return Some((
+            t.history.clone(),
+            t.message_id.clone(),
+            t.ledger_task_id.clone(),
+        ));
+    }
+    drop(targets);
+    Some((
+        ctx.file_history.clone()?,
+        ctx.current_user_message_id.clone()?,
+        ctx.task_id.clone(),
+    ))
+}
+
+/// `resolve_with_scope` for read-only tools: also accepts absolute paths under
+/// the task's `extra_read_roots` (other projects, for hub tasks).
+pub(crate) fn resolve_for_read(
+    context: &ToolContext,
+    rel_path: &str,
+) -> std::result::Result<std::path::PathBuf, ToolOutput> {
+    match resolve_with_scope(context, rel_path) {
+        Err(out) if out.content.starts_with("PATH_SCOPE_VIOLATION") => context
+            .extra_read_roots
+            .iter()
+            .find_map(|root| resolve_within_project(root, rel_path).ok())
+            .ok_or(out),
+        other => other,
+    }
+}
+
 pub(crate) fn resolve_within_project(
     project_root: &std::path::Path,
     rel_path: &str,
@@ -871,7 +983,7 @@ async fn execute_read_file_one(params: Value, context: &ToolContext) -> Result<T
         (None, Some(e)) => Some(e),
         _ => None,
     };
-    let full_path = match resolve_with_scope(context, path) {
+    let full_path = match resolve_for_read(context, path) {
         Ok(p) => p,
         Err(violation) => return Ok(violation),
     };
@@ -2484,7 +2596,7 @@ async fn execute_create_file_one(
         return Ok(scope_violation);
     }
 
-    let full_path = match resolve_with_scope(context, path) {
+    let full_path = match resolve_for_write(context, path).await {
         Ok(p) => p,
         Err(violation) => return Ok(violation),
     };
@@ -2664,7 +2776,7 @@ async fn execute_edit_file_one(params: Value, context: &ToolContext) -> Result<T
     if let Some(scope_violation) = check_write_scope(context, path) {
         return Ok(scope_violation);
     }
-    let full_path_for_check = match resolve_with_scope(context, path) {
+    let full_path_for_check = match resolve_for_write(context, path).await {
         Ok(p) => p,
         Err(violation) => return Ok(violation),
     };
@@ -2704,10 +2816,7 @@ async fn execute_edit_file_one(params: Value, context: &ToolContext) -> Result<T
     let hint_line = params["hint_line"].as_u64().map(|n| n as usize);
     let replace_all = params["replace_all"].as_bool().unwrap_or(false);
 
-    let full_path = match resolve_with_scope(context, path) {
-        Ok(p) => p,
-        Err(violation) => return Ok(violation),
-    };
+    let full_path = full_path_for_check.clone();
 
     // Whether the file was ever read is a property of the conversation, not of
     // the on-disk state, so it's sampled before the lock.
@@ -2971,7 +3080,7 @@ async fn execute_list_directory(params: Value, context: &ToolContext) -> Result<
     let full_path = if path.is_empty() || path == "." {
         context.project_root.clone()
     } else {
-        match resolve_with_scope(context, path) {
+        match resolve_for_read(context, path) {
             Ok(p) => p,
             Err(violation) => return Ok(violation),
         }
@@ -3037,11 +3146,11 @@ async fn execute_move_file(params: Value, context: &ToolContext) -> Result<ToolO
     if let Some(v) = check_write_scope(context, new_path) {
         return Ok(v);
     }
-    let src = match resolve_with_scope(context, path) {
+    let src = match resolve_for_write(context, path).await {
         Ok(p) => p,
         Err(v) => return Ok(v),
     };
-    let dst = match resolve_with_scope(context, new_path) {
+    let dst = match resolve_for_write(context, new_path).await {
         Ok(p) => p,
         Err(v) => return Ok(v),
     };
@@ -3183,13 +3292,10 @@ pub(crate) fn maybe_emit_memory_updated(path: &str, ctx: &ToolContext) {
 
 /// Snapshot `abs_path` before mutation and emit FileTracked. Failure is non-fatal.
 pub(crate) fn track_before_write(ctx: &ToolContext, abs_path: &std::path::Path) {
-    let (Some(history), Some(message_id)) = (
-        ctx.file_history.as_ref(),
-        ctx.current_user_message_id.as_ref(),
-    ) else {
+    let Some((history, message_id, event_task_id)) = history_route(ctx, abs_path) else {
         return;
     };
-    match history.capture(message_id, abs_path) {
+    match history.capture(&message_id, abs_path) {
         Ok(outcome) => {
             use crate::file_history::CaptureOutcome;
             let rel = match outcome {
@@ -3202,8 +3308,8 @@ pub(crate) fn track_before_write(ctx: &ToolContext, abs_path: &std::path::Path) 
                 }
             };
             let _ = ctx.event_tx.try_send(TaskEvent::FileTracked {
-                task_id: ctx.task_id.clone(),
-                message_id: message_id.clone(),
+                task_id: event_task_id,
+                message_id,
                 kind: crate::FileTrackedKind::EditTool,
                 paths: vec![rel],
             });

@@ -26,6 +26,7 @@ export function Explorer({ onOpenFile }) {
   const loading = useExplorer((s) => s.loading);
   const error = useExplorer((s) => s.error);
   const loadProjects = useExplorer((s) => s.loadProjects);
+  const hubProject = useExplorer((s) => s.hubProject);
   const addProject = useExplorer((s) => s.addProject);
   const collapseAllProjects = useExplorer((s) => s.collapseAllProjects);
   const manualOrder = useExplorer((s) => s.manualOrder);
@@ -464,6 +465,11 @@ export function Explorer({ onOpenFile }) {
           </div>
         )}
         <SyncProgressBar />
+        {hubProject && (
+          <SortableProjectList projects={[hubProject]}>
+            <ProjectSection key={hubProject.id} project={hubProject} onOpenFile={onOpenFile} />
+          </SortableProjectList>
+        )}
         <SortableProjectList projects={projects}>
           {projects.map((p) => (
             <ProjectSection key={p.id} project={p} onOpenFile={onOpenFile} />

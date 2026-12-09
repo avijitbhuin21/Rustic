@@ -344,17 +344,214 @@ pub enum WebSearchBackend {
     Tavily,
     Brave,
     Mcp,
+    Perplexity,
+}
+
+/// One entry in the ordered web-search provider chain.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum WebSearchProviderKind {
+    /// The model provider's own server-side search (Claude, Gemini, OpenAI).
+    Native,
+    Perplexity,
+    Tavily,
+    Brave,
+    /// Forward the query to a connected MCP tool chosen by name.
+    McpTool,
+}
+
+impl WebSearchProviderKind {
+    pub const ALL: [WebSearchProviderKind; 5] = [
+        WebSearchProviderKind::Native,
+        WebSearchProviderKind::Perplexity,
+        WebSearchProviderKind::Tavily,
+        WebSearchProviderKind::Brave,
+        WebSearchProviderKind::McpTool,
+    ];
+
+    /// Human-readable name used in tool output and errors.
+    pub fn label(self) -> &'static str {
+        match self {
+            WebSearchProviderKind::Native => "Native",
+            WebSearchProviderKind::Perplexity => "Perplexity",
+            WebSearchProviderKind::Tavily => "Tavily",
+            WebSearchProviderKind::Brave => "Brave",
+            WebSearchProviderKind::McpTool => "MCP tool",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebSearchProviderSlot {
+    pub kind: WebSearchProviderKind,
+    #[serde(default)]
+    pub enabled: bool,
+    /// API key for Perplexity / Tavily / Brave. Unused by Native and McpTool.
+    #[serde(default)]
+    pub api_key: String,
+    /// Tool name to call when `kind` is `McpTool`.
+    #[serde(default)]
+    pub mcp_tool: String,
+}
+
+impl WebSearchProviderSlot {
+    fn new(kind: WebSearchProviderKind, enabled: bool) -> Self {
+        Self {
+            kind,
+            enabled,
+            api_key: String::new(),
+            mcp_tool: String::new(),
+        }
+    }
+}
+
+/// How `web_search` is served for one turn.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebSearchPlan {
+    /// No search this turn; the string says why (shown to the agent).
+    Off(String),
+    /// The model provider runs search server-side.
+    Native,
+    /// The client-side `web_search` tool tries these slots in order.
+    Client(Vec<WebSearchProviderSlot>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WebSearchConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Legacy single-backend field, read only to migrate configs saved
+    /// before `providers` existed.
     #[serde(default)]
     pub backend: WebSearchBackend,
-    /// API key for Tavily / Brave. Empty string = not configured.
+    /// Legacy API key paired with `backend`.
     #[serde(default)]
     pub api_key: String,
+    /// Ordered fallback chain. Empty = not yet migrated (see `effective_providers`).
+    #[serde(default)]
+    pub providers: Vec<WebSearchProviderSlot>,
+}
+
+impl WebSearchConfig {
+    /// The ordered chain with every provider kind present exactly once,
+    /// migrating the legacy `backend`/`api_key` pair when `providers` is empty.
+    pub fn effective_providers(&self) -> Vec<WebSearchProviderSlot> {
+        use WebSearchProviderKind as K;
+        let mut out: Vec<WebSearchProviderSlot> = Vec::new();
+        if self.providers.is_empty() {
+            let legacy_key = self.api_key.trim().to_string();
+            let keyed = |kind: K, matches: bool| {
+                let mut s = WebSearchProviderSlot::new(kind, matches && !legacy_key.is_empty());
+                if matches {
+                    s.api_key = legacy_key.clone();
+                }
+                s
+            };
+            if self.backend == WebSearchBackend::Mcp {
+                let mut mcp = WebSearchProviderSlot::new(K::McpTool, true);
+                mcp.mcp_tool = "web_search".to_string();
+                out.push(mcp);
+            }
+            out.push(WebSearchProviderSlot::new(K::Native, true));
+            out.push(keyed(
+                K::Perplexity,
+                self.backend == WebSearchBackend::Perplexity,
+            ));
+            out.push(keyed(K::Tavily, self.backend == WebSearchBackend::Tavily));
+            out.push(keyed(K::Brave, self.backend == WebSearchBackend::Brave));
+        } else {
+            for slot in &self.providers {
+                if !out.iter().any(|s| s.kind == slot.kind) {
+                    out.push(slot.clone());
+                }
+            }
+        }
+        for kind in K::ALL {
+            if !out.iter().any(|s| s.kind == kind) {
+                out.push(WebSearchProviderSlot::new(kind, false));
+            }
+        }
+        out
+    }
+
+    /// Whether the user allows the model provider's native search at all.
+    pub fn native_allowed(&self) -> bool {
+        self.enabled
+            && self
+                .effective_providers()
+                .iter()
+                .any(|s| s.kind == WebSearchProviderKind::Native && s.enabled)
+    }
+
+    /// Decide how search is served: the first usable enabled slot picks the
+    /// mode. Native wins only when it comes first and the provider supports
+    /// it; otherwise every usable client-side slot forms the fallback chain
+    /// (Native can't be a runtime fallback since it runs inside the model).
+    pub fn plan(
+        &self,
+        provider_has_native: bool,
+        mcp_tool_available: impl Fn(&str) -> bool,
+    ) -> WebSearchPlan {
+        if !self.enabled {
+            return WebSearchPlan::Off(
+                "web search is turned off in Settings → Agent → Tools → Web Search".to_string(),
+            );
+        }
+        let mut chain: Vec<WebSearchProviderSlot> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for slot in self.effective_providers().into_iter().filter(|s| s.enabled) {
+            let usable = match slot.kind {
+                WebSearchProviderKind::Native => {
+                    if provider_has_native && chain.is_empty() {
+                        return WebSearchPlan::Native;
+                    }
+                    if !provider_has_native {
+                        skipped.push("Native (this model has no built-in search)".to_string());
+                    }
+                    false
+                }
+                WebSearchProviderKind::McpTool => {
+                    let tool = slot.mcp_tool.trim();
+                    if tool.is_empty() {
+                        skipped.push("MCP tool (no tool name set)".to_string());
+                        false
+                    } else if !mcp_tool_available(tool) {
+                        skipped.push(format!(
+                            "MCP tool `{}` (not provided by any MCP server active in this project)",
+                            tool
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => {
+                    if slot.api_key.trim().is_empty() {
+                        skipped.push(format!("{} (no API key)", slot.kind.label()));
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if usable {
+                chain.push(slot);
+            }
+        }
+        if chain.is_empty() {
+            let why = if skipped.is_empty() {
+                "every web search provider is switched off in Settings → Agent → Tools → Web Search"
+                    .to_string()
+            } else {
+                format!(
+                    "no web search provider is usable right now: {}",
+                    skipped.join("; ")
+                )
+            };
+            WebSearchPlan::Off(why)
+        } else {
+            WebSearchPlan::Client(chain)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,5 +658,123 @@ pub struct ToolConfig {
 impl ToolConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod web_search_plan_tests {
+    use super::*;
+    use WebSearchProviderKind as K;
+
+    fn slot(kind: K, enabled: bool, key: &str) -> WebSearchProviderSlot {
+        WebSearchProviderSlot {
+            kind,
+            enabled,
+            api_key: key.to_string(),
+            mcp_tool: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_mcp_backend_falls_back_to_native() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Mcp,
+            ..Default::default()
+        };
+        let order: Vec<K> = cfg.effective_providers().iter().map(|s| s.kind).collect();
+        assert_eq!(order[0], K::McpTool);
+        assert_eq!(order[1], K::Native);
+        assert_eq!(cfg.plan(true, |_| false), WebSearchPlan::Native);
+        match cfg.plan(true, |t| t == "web_search") {
+            WebSearchPlan::Client(chain) => assert_eq!(chain[0].kind, K::McpTool),
+            other => panic!("expected client chain, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn legacy_tavily_key_migrates_into_its_slot() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Tavily,
+            api_key: "tvly-x".into(),
+            ..Default::default()
+        };
+        match cfg.plan(false, |_| false) {
+            WebSearchPlan::Client(chain) => {
+                assert_eq!(chain.len(), 1);
+                assert_eq!(chain[0].kind, K::Tavily);
+                assert_eq!(chain[0].api_key, "tvly-x");
+            }
+            other => panic!("expected client chain, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn native_first_wins_only_when_supported() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            providers: vec![
+                slot(K::Native, true, ""),
+                slot(K::Perplexity, true, "pplx"),
+                slot(K::Brave, true, "brv"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cfg.plan(true, |_| false), WebSearchPlan::Native);
+        match cfg.plan(false, |_| false) {
+            WebSearchPlan::Client(chain) => {
+                let kinds: Vec<K> = chain.iter().map(|s| s.kind).collect();
+                assert_eq!(kinds, vec![K::Perplexity, K::Brave]);
+            }
+            other => panic!("expected client chain, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn client_slot_above_native_takes_precedence() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            providers: vec![slot(K::Perplexity, true, "pplx"), slot(K::Native, true, "")],
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.plan(true, |_| false),
+            WebSearchPlan::Client(_)
+        ));
+    }
+
+    #[test]
+    fn off_explains_why() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            providers: vec![slot(K::Native, true, ""), slot(K::Tavily, true, "")],
+            ..Default::default()
+        };
+        match cfg.plan(false, |_| false) {
+            WebSearchPlan::Off(why) => {
+                assert!(why.contains("no built-in search"), "{}", why);
+                assert!(why.contains("Tavily (no API key)"), "{}", why);
+            }
+            other => panic!("expected Off, got {:?}", other),
+        }
+        let disabled = WebSearchConfig::default();
+        assert!(matches!(
+            disabled.plan(true, |_| true),
+            WebSearchPlan::Off(_)
+        ));
+    }
+
+    #[test]
+    fn effective_providers_fills_missing_kinds_once() {
+        let cfg = WebSearchConfig {
+            enabled: true,
+            providers: vec![slot(K::Brave, true, "b"), slot(K::Brave, false, "")],
+            ..Default::default()
+        };
+        let eff = cfg.effective_providers();
+        assert_eq!(eff.len(), K::ALL.len());
+        assert_eq!(eff[0].kind, K::Brave);
+        assert!(eff[0].enabled);
     }
 }

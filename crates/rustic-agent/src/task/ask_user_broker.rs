@@ -25,6 +25,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct AskUserBroker {
     pending: Mutex<HashMap<String, oneshot::Sender<AskUserResponse>>>,
+    /// request_id → task_id for every entry in `pending`.
+    owners: Mutex<HashMap<String, String>>,
 }
 
 /// What the frontend sends back. `answers` is keyed by the question `id`
@@ -60,6 +62,10 @@ impl AskUserBroker {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending.insert(request_id.clone(), tx);
         }
+        self.owners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id.clone(), task_id.to_string());
         let _ = event_tx.try_send(TaskEvent::AskUserRequest {
             task_id: task_id.to_string(),
             request_id: request_id.clone(),
@@ -94,10 +100,27 @@ impl AskUserBroker {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending.remove(request_id)
         };
+        self.forget_owner(request_id);
         match sender {
             Some(tx) => tx.send(response).is_ok(),
             None => false,
         }
+    }
+
+    /// Whether `task_id` has an `ask_user` question waiting on the user.
+    pub fn has_pending_for_task(&self, task_id: &str) -> bool {
+        self.owners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|t| t == task_id)
+    }
+
+    fn forget_owner(&self, request_id: &str) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(request_id);
     }
 
     /// Number of requests still waiting for an answer.
@@ -117,6 +140,7 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
+        self.broker.forget_owner(self.request_id);
         if !self.armed {
             return;
         }

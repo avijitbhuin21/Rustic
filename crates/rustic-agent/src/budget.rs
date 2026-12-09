@@ -35,6 +35,26 @@ pub struct BudgetSettings {
     /// `None` disables. Missing from older configs → Some(50).
     #[serde(default = "default_soft_turn_limit_field")]
     pub soft_turn_limit: Option<u32>,
+    /// How many child tasks one all-projects (hub) chat may have running at
+    /// once. Missing from older configs → Some(4).
+    #[serde(default = "default_max_hub_children_field")]
+    pub max_hub_children: Option<usize>,
+}
+
+/// Default cap on an all-projects chat's running child tasks.
+pub const DEFAULT_MAX_HUB_CHILDREN: usize = 4;
+
+fn default_max_hub_children_field() -> Option<usize> {
+    Some(DEFAULT_MAX_HUB_CHILDREN)
+}
+
+impl BudgetSettings {
+    /// Effective hub child cap (at least 1).
+    pub fn hub_child_cap(&self) -> usize {
+        self.max_hub_children
+            .unwrap_or(DEFAULT_MAX_HUB_CHILDREN)
+            .max(1)
+    }
 }
 
 /// Default sub-agent concurrency cap.
@@ -229,6 +249,7 @@ mod tests {
             daily_cost_ceiling_cents: Some(100), // $1
             max_concurrent_subagents: None,
             soft_turn_limit: None,
+            max_hub_children: None,
         });
         b.record_cost(0.50);
         assert!(matches!(b.check_within_ceiling(), CeilingCheck::Allowed));
@@ -274,6 +295,7 @@ mod tests {
             daily_cost_ceiling_cents: None,
             max_concurrent_subagents: None,
             soft_turn_limit: None,
+            max_hub_children: None,
         });
         let p1 = b.acquire_stream_permit().await.expect("permit");
         // Second acquire must wait; verify it does NOT complete before we drop p1.
@@ -301,6 +323,7 @@ mod tests {
             daily_cost_ceiling_cents: None,
             max_concurrent_subagents: None,
             soft_turn_limit: None,
+            max_hub_children: None,
         });
         assert!(b.acquire_stream_permit().await.is_none());
     }

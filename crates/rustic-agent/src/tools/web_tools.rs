@@ -1,9 +1,10 @@
 //! `web_search` and `web_fetch` tool definitions and client-side executors.
 //!
-//! Claude/Gemini/GPT-5 replace these with server-side tools; OpenAI-compatible
-//! providers forward the call back here for local Tavily/Brave execution.
+//! Claude/Gemini/GPT-5 can replace `web_search` with server-side search; when
+//! the turn's plan is client-side, the call lands here and walks the user's
+//! ordered provider chain (Perplexity / Tavily / Brave / an MCP tool).
 
-use crate::config::{ToolConfig, WebSearchBackend};
+use crate::config::{ToolConfig, WebSearchPlan, WebSearchProviderKind, WebSearchProviderSlot};
 use crate::provider::{AiProvider, ContentBlock, Message, ProviderConfig, Role, ToolDef};
 use crate::tools::{reject_removed_batch, ToolContext, ToolOutput};
 use anyhow::Result;
@@ -11,19 +12,12 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-/// `native_web_search` is set when the active provider runs web search itself
-/// (FreeBuff/codebuff). In that case `web_search` is always offered — it needs
-/// no Tavily/Brave backend or API key, and the executor routes the call to the
-/// provider instead of the local search backends.
-pub fn definitions_for(config: &ToolConfig, native_web_search: bool) -> Vec<ToolDef> {
+/// `offer_web_search` is decided per turn by the executor (native plan,
+/// client chain, or FreeBuff's own web access); `web_fetch` follows config.
+pub fn definitions_for(config: &ToolConfig, offer_web_search: bool) -> Vec<ToolDef> {
     let mut defs = Vec::new();
 
-    // Offer web_search when a native-search provider is active, or when the user
-    // has enabled a local backend (Tavily/Brave; Mcp is skipped to avoid a
-    // name collision with the MCP server's own web_search tool).
-    if native_web_search
-        || (config.web_search.enabled && config.web_search.backend != WebSearchBackend::Mcp)
-    {
+    if offer_web_search {
         defs.push(ToolDef {
             name: "web_search".to_string(),
             description:
@@ -121,39 +115,185 @@ async fn run_web_search_one(params: Value, context: &ToolContext) -> Result<Tool
         }
     };
 
-    let cfg = &context.tool_config.web_search;
-    if !cfg.enabled {
-        return Ok(ToolOutput {
-            content: "web_search is disabled. Enable it in Settings → Tools.".to_string(),
-            is_error: true,
-            attachments: Vec::new(),
-        });
-    }
-    if cfg.api_key.trim().is_empty() {
-        return Ok(ToolOutput {
-            content: "web_search backend has no API key configured. \
-                Open Settings → Tools and supply one."
-                .to_string(),
-            is_error: true,
-            attachments: Vec::new(),
-        });
-    }
+    let available: std::collections::HashSet<&str> = context
+        .mcp_tool_defs
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    // Native search never reaches this executor (it runs inside the model),
+    // so the client chain is resolved as if the provider had none.
+    let chain = match context
+        .tool_config
+        .web_search
+        .plan(false, |t| available.contains(t))
+    {
+        WebSearchPlan::Client(chain) => chain,
+        WebSearchPlan::Off(why) => {
+            return Ok(ToolOutput {
+                content: format!("web_search is unavailable: {}.", why),
+                is_error: true,
+                attachments: Vec::new(),
+            });
+        }
+        WebSearchPlan::Native => Vec::new(),
+    };
 
-    match cfg.backend {
-        WebSearchBackend::Tavily => search_tavily(&query, &cfg.api_key).await,
-        WebSearchBackend::Brave => search_brave(&query, &cfg.api_key).await,
-        WebSearchBackend::Mcp => Ok(ToolOutput {
-            content: "web_search is set to Tavily MCP — the MCP server handles this tool. \
-                Ensure the MCP server is configured under Settings → MCP Servers."
-                .to_string(),
-            is_error: true,
-            attachments: Vec::new(),
-        }),
+    let mut failures: Vec<String> = Vec::new();
+    for slot in &chain {
+        match run_slot(slot, &query, context).await {
+            Ok(body) => {
+                let mut out = format!(
+                    "Web search results for \"{}\" (via {}):\n",
+                    query,
+                    slot_label(slot)
+                );
+                if !failures.is_empty() {
+                    out.push_str(&format!("(Fell back after: {}.)\n", failures.join("; ")));
+                }
+                out.push_str(&body);
+                return Ok(ToolOutput {
+                    content: out,
+                    is_error: false,
+                    attachments: Vec::new(),
+                });
+            }
+            Err(e) => failures.push(format!("{} failed: {}", slot_label(slot), e)),
+        }
+    }
+    Ok(ToolOutput {
+        content: format!(
+            "web_search failed on every configured provider: {}",
+            failures.join("; ")
+        ),
+        is_error: true,
+        attachments: Vec::new(),
+    })
+}
+
+/// Display name for a slot, including the MCP tool name when relevant.
+fn slot_label(slot: &WebSearchProviderSlot) -> String {
+    match slot.kind {
+        WebSearchProviderKind::McpTool => format!("MCP tool `{}`", slot.mcp_tool.trim()),
+        k => k.label().to_string(),
     }
 }
 
-async fn search_tavily(query: &str, api_key: &str) -> Result<ToolOutput> {
-    let client = reqwest::Client::new();
+/// One search hit, normalised across backends.
+struct Hit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+const SEARCH_TIMEOUT_SECS: u64 = 30;
+const MAX_MCP_SEARCH_CHARS: usize = 20_000;
+
+/// Run one provider; `Err` carries a short reason so the chain can fall through.
+async fn run_slot(
+    slot: &WebSearchProviderSlot,
+    query: &str,
+    context: &ToolContext,
+) -> std::result::Result<String, String> {
+    let key = slot.api_key.trim();
+    let hits = match slot.kind {
+        WebSearchProviderKind::Perplexity => search_perplexity(query, key).await?,
+        WebSearchProviderKind::Tavily => search_tavily(query, key).await?,
+        WebSearchProviderKind::Brave => search_brave(query, key).await?,
+        WebSearchProviderKind::McpTool => return search_mcp_tool(slot, query, context).await,
+        WebSearchProviderKind::Native => return Err("runs inside the model".to_string()),
+    };
+    Ok(format_hits(query, &hits))
+}
+
+/// Render hits as the numbered list every backend shares.
+fn format_hits(query: &str, hits: &[Hit]) -> String {
+    if hits.is_empty() {
+        return format!("No results for \"{}\".\n", query);
+    }
+    let mut out = String::new();
+    for (i, h) in hits.iter().take(10).enumerate() {
+        let title = if h.title.is_empty() {
+            "(untitled)"
+        } else {
+            &h.title
+        };
+        out.push_str(&format!(
+            "\n{}. {} — {}\n   {}\n",
+            i + 1,
+            title,
+            h.url,
+            truncate(&h.snippet, 280)
+        ));
+    }
+    out
+}
+
+/// Shared HTTP client with a bounded timeout for search backends.
+fn search_client() -> std::result::Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(SEARCH_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Turn a non-2xx response into a short fallback reason.
+fn http_failure(status: reqwest::StatusCode, body: &str) -> String {
+    let hint = match status.as_u16() {
+        401 | 403 => " (API key rejected)",
+        429 => " (rate limited)",
+        _ => "",
+    };
+    format!("HTTP {}{}: {}", status.as_u16(), hint, truncate(body, 300))
+}
+
+/// Pull `results[]` entries into hits using the given field names.
+fn hits_from(results: &[Value], title: &str, url: &str, snippet: &str) -> Vec<Hit> {
+    results
+        .iter()
+        .map(|r| Hit {
+            title: r
+                .get(title)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            url: r
+                .get(url)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            snippet: r
+                .get(snippet)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect()
+}
+
+/// Perplexity Search API: ranked results (no generated answer).
+async fn search_perplexity(query: &str, api_key: &str) -> std::result::Result<Vec<Hit>, String> {
+    let resp = search_client()?
+        .post("https://api.perplexity.ai/search")
+        .bearer_auth(api_key)
+        .json(&json!({ "query": query, "max_results": 10 }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(http_failure(status, &text));
+    }
+    let data: Value = serde_json::from_str(&text).map_err(|e| format!("bad JSON: {}", e))?;
+    let results = data
+        .get("results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(hits_from(&results, "title", "url", "snippet"))
+}
+
+async fn search_tavily(query: &str, api_key: &str) -> std::result::Result<Vec<Hit>, String> {
     let body = json!({
         "api_key": api_key,
         "query": query,
@@ -162,117 +302,89 @@ async fn search_tavily(query: &str, api_key: &str) -> Result<ToolOutput> {
         "include_answer": false,
         "include_raw_content": false,
     });
-    let resp = client
+    let resp = search_client()?
         .post("https://api.tavily.com/search")
         .json(&body)
         .send()
-        .await?;
-
+        .await
+        .map_err(|e| e.to_string())?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Ok(ToolOutput {
-            content: format!("Tavily error {}: {}", status, truncate(&text, 500)),
-            is_error: true,
-            attachments: Vec::new(),
-        });
+        return Err(http_failure(status, &text));
     }
-
-    let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let data: Value = serde_json::from_str(&text).map_err(|e| format!("bad JSON: {}", e))?;
     let results = data
         .get("results")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-
-    if results.is_empty() {
-        return Ok(ToolOutput {
-            content: format!("No results for \"{}\".", query),
-            is_error: false,
-            attachments: Vec::new(),
-        });
-    }
-
-    let mut out = format!("Web search results for \"{}\":\n", query);
-    for (i, r) in results.iter().take(10).enumerate() {
-        let title = r
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(untitled)");
-        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        let snippet = r.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        out.push_str(&format!(
-            "\n{}. {} — {}\n   {}\n",
-            i + 1,
-            title,
-            url,
-            truncate(snippet, 280)
-        ));
-    }
-    Ok(ToolOutput {
-        content: out,
-        is_error: false,
-        attachments: Vec::new(),
-    })
+    Ok(hits_from(&results, "title", "url", "content"))
 }
 
-async fn search_brave(query: &str, api_key: &str) -> Result<ToolOutput> {
-    let client = reqwest::Client::new();
-    let resp = client
+async fn search_brave(query: &str, api_key: &str) -> std::result::Result<Vec<Hit>, String> {
+    let resp = search_client()?
         .get("https://api.search.brave.com/res/v1/web/search")
         .query(&[("q", query), ("count", "10")])
         .header("Accept", "application/json")
         .header("X-Subscription-Token", api_key)
         .send()
-        .await?;
-
+        .await
+        .map_err(|e| e.to_string())?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Ok(ToolOutput {
-            content: format!("Brave Search error {}: {}", status, truncate(&text, 500)),
-            is_error: true,
-            attachments: Vec::new(),
-        });
+        return Err(http_failure(status, &text));
     }
-
-    let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let data: Value = serde_json::from_str(&text).map_err(|e| format!("bad JSON: {}", e))?;
     let results = data
         .get("web")
         .and_then(|w| w.get("results"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    Ok(hits_from(&results, "title", "url", "description"))
+}
 
-    if results.is_empty() {
-        return Ok(ToolOutput {
-            content: format!("No results for \"{}\".", query),
-            is_error: false,
-            attachments: Vec::new(),
-        });
+/// Forward the query to the configured MCP tool as `{ "query": ... }`.
+async fn search_mcp_tool(
+    slot: &WebSearchProviderSlot,
+    query: &str,
+    context: &ToolContext,
+) -> std::result::Result<String, String> {
+    let Some(mgr) = context.mcp_manager.as_ref() else {
+        return Err("no MCP manager on this host".to_string());
+    };
+    let out = crate::task::executor::call_mcp_tool(
+        mgr,
+        slot.mcp_tool.trim(),
+        json!({ "query": query }),
+        &context.mcp_tool_defs,
+        &context.project_root,
+    )
+    .await;
+    if out.is_error {
+        return Err(truncate(&out.content, 300));
     }
+    Ok(format!("\n{}\n", mcp_result_text(&out.content)))
+}
 
-    let mut out = format!("Web search results for \"{}\":\n", query);
-    for (i, r) in results.iter().take(10).enumerate() {
-        let title = r
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(untitled)");
-        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        let snippet = r.get("description").and_then(|v| v.as_str()).unwrap_or("");
-        out.push_str(&format!(
-            "\n{}. {} — {}\n   {}\n",
-            i + 1,
-            title,
-            url,
-            truncate(snippet, 280)
-        ));
-    }
-    Ok(ToolOutput {
-        content: out,
-        is_error: false,
-        attachments: Vec::new(),
-    })
+/// Prefer the text parts of an MCP `content` array over raw JSON.
+fn mcp_result_text(raw: &str) -> String {
+    let text = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("content").and_then(|c| c.as_array()).map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.to_string());
+    truncate(&text, MAX_MCP_SEARCH_CHARS)
 }
 
 const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;

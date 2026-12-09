@@ -15,7 +15,7 @@
 use crate::provider::ToolDef;
 use crate::task::permissions::PermissionLevel;
 use crate::task::PermissionOp;
-use crate::tools::file_ops::{check_sensitive_path, check_write_scope, resolve_with_scope};
+use crate::tools::file_ops::{check_sensitive_path, check_write_scope, resolve_for_write};
 use crate::tools::{ToolContext, ToolOutput};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -101,7 +101,7 @@ pub async fn execute(params: Value, context: &ToolContext) -> Result<ToolOutput>
     if let Some(scope_violation) = check_write_scope(context, path) {
         return Ok(scope_violation);
     }
-    let full_path = match resolve_with_scope(context, path) {
+    let full_path = match resolve_for_write(context, path).await {
         Ok(p) => p,
         Err(violation) => return Ok(violation),
     };
