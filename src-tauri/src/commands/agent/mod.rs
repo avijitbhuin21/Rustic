@@ -1035,6 +1035,11 @@ pub async fn send_message(
                 rustic_agent::issue_reporting_addendum()
             )
         };
+        let system_prompt = if agent.mcp_manager.lock_safe().bundled_browser_enabled() {
+            format!("{}{}", system_prompt, rustic_agent::browser_addendum())
+        } else {
+            system_prompt
+        };
         let system_prompt = if is_hub_task {
             format!(
                 "{}{}",
@@ -1775,6 +1780,12 @@ pub async fn send_message(
                 permission_broker,
                 event_tx: event_tx.clone(),
                 task_id: task_id_clone.clone(),
+                session_label: agent_arc
+                    .lock_safe()
+                    .tasks
+                    .get(&task_id_clone)
+                    .map(|t| t.info.title.clone())
+                    .unwrap_or_default(),
                 file_lock: Arc::clone(&file_lock),
                 file_read_registry: Arc::new(rustic_agent::FileReadRegistry::new()),
                 mcp_manager: Some(Arc::clone(&mcp_manager_arc)),
@@ -3035,6 +3046,7 @@ pub async fn delete_task(
     task_id: String,
 ) -> Result<(), String> {
     crate::commands::terminal::close_task_terminals(&app, &task_id);
+    rustic_app::browser::release_task(state.inner(), &task_id);
     // STEP 1: Signal cancellation BEFORE doing anything else. If the
     // executor is currently mid-turn (waiting on a provider response,
     // backing off after a 429, or running a tool), it polls this token
@@ -3987,14 +3999,23 @@ pub fn get_tool_config(state: State<'_, AppState>) -> Result<ToolConfig, String>
 }
 
 #[tauri::command]
-pub fn set_tool_config(state: State<'_, AppState>, config: ToolConfig) -> Result<(), String> {
+pub fn set_tool_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ToolConfig,
+) -> Result<(), String> {
     let mut agent = state.agent.lock_safe();
     agent.tool_config = config;
     let json = serde_json::to_string(&agent.tool_config).map_err(|e| e.to_string())?;
     drop(agent);
-    let db = state.db.lock_safe();
-    db.set_setting("tool_config", &json)
-        .map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock_safe();
+        db.set_setting("tool_config", &json)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(dir) = crate::app_paths::app_data_dir(&app) {
+        rustic_app::browser::apply(state.inner(), &dir, false);
+    }
     Ok(())
 }
 

@@ -355,6 +355,9 @@ pub struct ToolContext {
     pub permission_broker: Arc<PermissionBroker>,
     pub event_tx: EventTx,
     pub task_id: String,
+    /// Name this task's browser session shows on its tabs (the chat title;
+    /// "<chat> / <agent>" for sub-agents). Empty = the task id.
+    pub session_label: String,
     pub file_lock: Arc<FileLockRegistry>,
     /// Sub-agents get a fresh registry — their context is independent of the parent's.
     pub file_read_registry: Arc<FileReadRegistry>,
@@ -536,6 +539,7 @@ impl ToolContext {
             permission_broker: Arc::new(PermissionBroker::new()),
             event_tx,
             task_id: "test-task".to_string(),
+            session_label: String::new(),
             file_lock: FileLockRegistry::new(),
             file_read_registry: Arc::new(FileReadRegistry::new()),
             mcp_manager: None,

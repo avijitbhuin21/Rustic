@@ -13,6 +13,7 @@
 
 pub mod audio_stream;
 pub mod bootstrap;
+pub mod browser;
 pub mod cloud_sync;
 pub mod config;
 pub mod context;

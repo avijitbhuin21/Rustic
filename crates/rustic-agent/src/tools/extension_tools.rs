@@ -654,6 +654,7 @@ async fn add_mcp_server(params: Value, context: &ToolContext) -> Result<ToolOutp
     let add_result = tokio::task::spawn_blocking(
         move || -> anyhow::Result<(String, std::result::Result<Vec<crate::provider::ToolDef>, String>)> {
             match scope {
+                McpScope::Bundled => anyhow::bail!("the bundled browser is built in and can't be installed"),
                 McpScope::User => {
                     {
                         let mut m = mgr_clone.lock().unwrap_or_else(|p| p.into_inner());

@@ -48,6 +48,7 @@ fn resolve_scope_path(
     project_id: Option<&str>,
 ) -> Result<PathBuf, String> {
     match scope {
+        McpScope::Bundled => Err("the bundled browser has no config file".to_string()),
         McpScope::User => {
             let dir = crate::app_paths::app_data_dir(app)
                 .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;

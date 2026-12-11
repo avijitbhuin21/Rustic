@@ -358,6 +358,7 @@ pub(crate) async fn call_mcp_tool(
     tool_input: serde_json::Value,
     mcp_tool_defs: &[ToolDef],
     project_root: &std::path::Path,
+    session: Option<(&str, &str)>,
 ) -> ToolOutput {
     // Tracker #25: a server added mid-run (add_mcp_server) is missing from the
     // run's captured defs, so its numeric args went out as strings. The routed
@@ -395,9 +396,63 @@ pub(crate) async fn call_mcp_tool(
     let mcp_call = Arc::clone(mcp);
     let name = tool_name.to_string();
     let root = project_root.to_path_buf();
+    let session = session.map(|(t, l)| {
+        (
+            t.to_string(),
+            if l.trim().is_empty() {
+                t.to_string()
+            } else {
+                l.to_string()
+            },
+        )
+    });
+    // Set when the call went through a task's own session, so a timeout drops that one.
+    let task_key: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::default();
+    let task_key_in = Arc::clone(&task_key);
     let call_result = tokio::time::timeout(
         std::time::Duration::from_secs(MCP_CALL_TIMEOUT_SECS),
         tokio::task::spawn_blocking(move || {
+            // The bundled browser gets one client per task (its own session
+            // and tabs); everything else shares the server's client.
+            let bundled = session.as_ref().and_then(|_| {
+                let mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
+                mgr.bundled_config_for_tool(Some(&root), &name)
+            });
+            if let (Some(cfg), Some((task_id, label))) = (bundled, session) {
+                let existing = {
+                    let mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
+                    mgr.task_client(&cfg.id, &task_id)
+                };
+                let client = match existing {
+                    Some(c) => c,
+                    None => {
+                        // Connect off the manager lock: spawning the bridge
+                        // must never stall other tasks' tool calls.
+                        let fresh = crate::mcp::client::McpClient::connect(
+                            crate::mcp::task_session_config(&cfg, &label),
+                        )?;
+                        let mut mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
+                        mgr.insert_task_client(
+                            &cfg.id,
+                            &task_id,
+                            Arc::new(std::sync::Mutex::new(fresh)),
+                        )
+                    }
+                };
+                *task_key_in.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((cfg.id.clone(), task_id.clone()));
+                let (result, broken) = {
+                    let mut guard = client.lock().unwrap_or_else(|p| p.into_inner());
+                    let r = guard.call_tool(&name, tool_input);
+                    (r, guard.is_broken())
+                };
+                if broken {
+                    if let Ok(mut mgr) = mcp_call.lock() {
+                        mgr.drop_task_client(&cfg.id, &task_id);
+                    }
+                }
+                return result;
+            }
             // Resolve the owning client under the manager lock, then call
             // with only the per-client lock held.
             let client = {
@@ -434,9 +489,13 @@ pub(crate) async fn call_mcp_tool(
             let mcp_drop = Arc::clone(mcp);
             let name_drop = tool_name.to_string();
             let root_drop = project_root.to_path_buf();
+            let task_drop = task_key.lock().unwrap_or_else(|p| p.into_inner()).take();
             tokio::task::spawn_blocking(move || {
                 if let Ok(mut mgr) = mcp_drop.lock() {
-                    mgr.drop_client_for_tool(Some(&root_drop), &name_drop);
+                    match task_drop {
+                        Some((server, task)) => mgr.drop_task_client(&server, &task),
+                        None => mgr.drop_client_for_tool(Some(&root_drop), &name_drop),
+                    }
                 }
             });
             ToolOutput {
@@ -3370,6 +3429,10 @@ impl TaskExecutor {
                                     tool_input,
                                     &context.mcp_tool_defs,
                                     &context.project_root,
+                                    Some((
+                                        context.task_id.as_str(),
+                                        context.session_label.as_str(),
+                                    )),
                                 )
                                 .await
                             } else {
@@ -3491,6 +3554,10 @@ impl TaskExecutor {
                                     tool_input.clone(),
                                     &context.mcp_tool_defs,
                                     &context.project_root,
+                                    Some((
+                                        context.task_id.as_str(),
+                                        context.session_label.as_str(),
+                                    )),
                                 )
                                 .await
                             }

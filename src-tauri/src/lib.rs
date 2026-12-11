@@ -247,6 +247,10 @@ pub fn run() {
                     }
                 }
             }
+            match rustic_app::browser::apply(&app_state, &app_data_dir, false) {
+                Some(bin) => tracing::info!(medon = %bin.display(), "bundled browser available"),
+                None => tracing::info!("bundled browser not installed (no medon sidecar / MEDON_BIN, or turned off)"),
+            }
 
             if let Ok(Some(tok)) = secrets::get(commands::git::GIT_TOKEN_ACCOUNT) {
                 *app_state.git_token.lock_safe() = Some(tok);

@@ -1082,6 +1082,12 @@ pub(crate) async fn send_message(ctx: &ServerContext, args: &Value) -> Result<Va
                 permission_broker,
                 event_tx: event_tx.clone(),
                 task_id: task_id_clone.clone(),
+                session_label: agent_arc
+                    .lock_safe()
+                    .tasks
+                    .get(&task_id_clone)
+                    .map(|t| t.info.title.clone())
+                    .unwrap_or_default(),
                 file_lock: Arc::clone(&file_lock),
                 file_read_registry: Arc::new(rustic_agent::FileReadRegistry::new()),
                 mcp_manager: Some(Arc::clone(&mcp_manager_arc)),
@@ -2359,6 +2365,11 @@ fn build_turn_prep(
             rustic_agent::issue_reporting_addendum()
         )
     };
+    let system_prompt = if agent.mcp_manager.lock_safe().bundled_browser_enabled() {
+        format!("{}{}", system_prompt, rustic_agent::browser_addendum())
+    } else {
+        system_prompt
+    };
     let system_prompt = if let Some((roster, interrupted)) = hub_roster {
         format!(
             "{}{}",
@@ -2801,6 +2812,7 @@ async fn delete_task(ctx: &ServerContext, args: &Value) -> Result<Value, ApiErro
     let task_id = a.task_id;
     let state = ctx.state();
     crate::commands::terminal::close_task_terminals(ctx, &task_id);
+    rustic_app::browser::release_task(state, &task_id);
 
     {
         let agent = state.agent.lock_safe();
@@ -3117,6 +3129,7 @@ pub(crate) fn abort_task(ctx: &ServerContext, args: &Value) -> Result<Value, Api
     // Children no longer share the parent run's cancel token; signal them
     // explicitly on a user abort.
     let _ = ctx.state().subagent_registry.cancel_all_for_task(&task_id);
+    rustic_app::browser::release_task(ctx.state(), &task_id);
     let (token, was_waiting) = {
         let mut agent = ctx.state().agent.lock_safe();
         let was_waiting = agent

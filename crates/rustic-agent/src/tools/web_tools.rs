@@ -361,6 +361,7 @@ async fn search_mcp_tool(
         json!({ "query": query }),
         &context.mcp_tool_defs,
         &context.project_root,
+        None,
     )
     .await;
     if out.is_error {

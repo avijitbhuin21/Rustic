@@ -402,6 +402,8 @@ fn set_tool_config(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError>
     let db = ctx.state().db.lock_safe();
     db.set_setting("tool_config", &json)
         .map_err(|e| e.to_string())?;
+    drop(db);
+    rustic_app::browser::apply(ctx.state(), &ctx.data_dir(), true);
     ok(())
 }
 
@@ -921,6 +923,7 @@ fn resolve_scope_path(
     project_id: Option<&str>,
 ) -> Result<PathBuf, ApiError> {
     match scope {
+        McpScope::Bundled => Err("the bundled browser has no config file".to_string().into()),
         McpScope::User => Ok(ctx.data_dir().join("mcp.json")),
         McpScope::Project => {
             let pid = project_id

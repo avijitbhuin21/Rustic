@@ -224,7 +224,14 @@ pub struct McpManager {
     /// keyed by `project_key(root)`. A key being present also marks the
     /// project as loaded, which switches tool routing to project-aware mode.
     project_disabled: HashMap<String, BTreeSet<String>>,
+    /// Bundled-server clients, one per (server id, task id): each task's
+    /// browser session (its own tabs). Calls never queue behind another task's.
+    task_clients: HashMap<(String, String), SharedClient>,
 }
+
+/// Config id of the bundled Automedon browser. Sorts before `project-…` and
+/// `user-…`, so tool routing prefers it when names clash.
+pub const BUNDLED_BROWSER_ID: &str = "bundled-browser";
 
 /// Result of the consent-gated project-scope load (F-10).
 #[derive(Debug, Clone)]
@@ -277,6 +284,7 @@ impl McpManager {
             consent_path: None,
             project_consents: HashMap::new(),
             project_disabled: HashMap::new(),
+            task_clients: HashMap::new(),
         }
     }
 
@@ -288,6 +296,130 @@ impl McpManager {
     /// Register the host callback that pushes status changes to the UI.
     pub fn set_status_listener(&mut self, listener: McpStatusListener) {
         self.status_listener = Some(listener);
+    }
+
+    /// Install (Some) or remove (None) the bundled browser server. A changed
+    /// command line drops its clients, including every task's session.
+    pub fn set_bundled_browser(&mut self, transport: Option<McpTransport>) {
+        let current = self
+            .configs
+            .iter()
+            .find(|c| c.id == BUNDLED_BROWSER_ID)
+            .map(|c| c.transport.clone());
+        let unchanged = match (&current, &transport) {
+            (Some(a), Some(b)) => same_transport(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.forget_server(BUNDLED_BROWSER_ID);
+        self.release_server_task_clients(BUNDLED_BROWSER_ID);
+        self.configs.retain(|c| c.id != BUNDLED_BROWSER_ID);
+        if let Some(transport) = transport {
+            self.configs.push(McpServerConfig {
+                id: BUNDLED_BROWSER_ID.to_string(),
+                name: "browser".to_string(),
+                transport,
+                enabled: true,
+                scope: McpScope::Bundled,
+            });
+        }
+    }
+
+    /// True while the bundled browser is installed.
+    pub fn bundled_browser_enabled(&self) -> bool {
+        self.configs
+            .iter()
+            .any(|c| c.id == BUNDLED_BROWSER_ID && c.enabled)
+    }
+
+    /// The bundled server's config when a call to `name` routes to it.
+    pub fn bundled_config_for_tool(
+        &self,
+        root: Option<&Path>,
+        name: &str,
+    ) -> Option<McpServerConfig> {
+        let id = self.server_id_for_tool(root, name)?;
+        self.configs
+            .iter()
+            .find(|c| c.id == id && c.scope == McpScope::Bundled)
+            .cloned()
+    }
+
+    /// The session client of `task_id` on bundled server `server_id`, if connected.
+    pub fn task_client(&self, server_id: &str, task_id: &str) -> Option<SharedClient> {
+        self.task_clients
+            .get(&(server_id.to_string(), task_id.to_string()))
+            .cloned()
+    }
+
+    /// Store a freshly connected task client; an existing one (a concurrent
+    /// connect won the race) is kept and returned instead.
+    pub fn insert_task_client(
+        &mut self,
+        server_id: &str,
+        task_id: &str,
+        client: SharedClient,
+    ) -> SharedClient {
+        let key = (server_id.to_string(), task_id.to_string());
+        if let Some(existing) = self.task_clients.get(&key) {
+            release_client(client);
+            return Arc::clone(existing);
+        }
+        self.task_clients.insert(key, Arc::clone(&client));
+        client
+    }
+
+    /// Drop one task's client on `server_id` (broken or timed out).
+    pub fn drop_task_client(&mut self, server_id: &str, task_id: &str) {
+        if let Some(c) = self
+            .task_clients
+            .remove(&(server_id.to_string(), task_id.to_string()))
+        {
+            release_client(c);
+        }
+    }
+
+    /// Close every session of `task_id` and of its sub-agents (`task_id/<agent>`),
+    /// which hands their browser tabs back to the user. Returns how many closed.
+    pub fn release_task_clients(&mut self, task_id: &str) -> usize {
+        let sub = format!("{task_id}/");
+        let keys: Vec<(String, String)> = self
+            .task_clients
+            .keys()
+            .filter(|(_, t)| t == task_id || t.starts_with(&sub))
+            .cloned()
+            .collect();
+        for k in &keys {
+            if let Some(c) = self.task_clients.remove(k) {
+                release_client(c);
+            }
+        }
+        keys.len()
+    }
+
+    fn release_server_task_clients(&mut self, server_id: &str) {
+        let keys: Vec<(String, String)> = self
+            .task_clients
+            .keys()
+            .filter(|(s, _)| s == server_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(c) = self.task_clients.remove(&k) {
+                release_client(c);
+            }
+        }
+    }
+
+    /// Task ids that currently hold a bundled-server session.
+    pub fn tasks_with_sessions(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.task_clients.keys().map(|(_, t)| t.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Status to show for `id`: an in-flight connect wins over the last result.
@@ -475,6 +607,7 @@ impl McpManager {
         match scope {
             McpScope::User => self.user_path.as_deref(),
             McpScope::Project => self.project_path.as_deref(),
+            McpScope::Bundled => None,
         }
     }
 
@@ -562,6 +695,7 @@ impl McpManager {
         match scope {
             McpScope::User => self.user_path = Some(path.to_path_buf()),
             McpScope::Project => self.project_path = Some(path.to_path_buf()),
+            McpScope::Bundled => return Err(anyhow!("the bundled scope has no config file")),
         }
 
         let on_disk = Self::current_mtime(path);
@@ -1187,6 +1321,7 @@ impl McpManager {
             match scope {
                 McpScope::User => mgr.set_user_path(path.to_path_buf()),
                 McpScope::Project => mgr.set_project_path(path.to_path_buf()),
+                McpScope::Bundled => return Err(anyhow!("the bundled browser can't be edited")),
             }
             mgr.save_scope_raw(scope, content)?;
             let connectable = mgr.connectable_ids();
@@ -1386,7 +1521,14 @@ impl McpManager {
             .filter(|(name, _)| !disabled.contains(*name))
             .map(|(_, c)| c.id.clone())
             .collect();
+        ids.extend(
+            self.configs
+                .iter()
+                .filter(|c| c.enabled && c.scope == McpScope::Bundled)
+                .map(|c| c.id.clone()),
+        );
         ids.sort();
+        ids.dedup();
         ids
     }
 
@@ -1735,6 +1877,7 @@ fn scope_prefix(scope: McpScope) -> &'static str {
     match scope {
         McpScope::User => "user",
         McpScope::Project => "project",
+        McpScope::Bundled => "bundled",
     }
 }
 
@@ -1747,6 +1890,20 @@ pub fn project_key(root: &Path) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// The bundled server's command for one task's session: `--label <label>`
+/// names that session's tabs (shown on the tab badge and in `list_tabs`).
+pub fn task_session_config(cfg: &McpServerConfig, label: &str) -> McpServerConfig {
+    let mut c = cfg.clone();
+    if let McpTransport::Stdio { args, .. } = &mut c.transport {
+        let label: String = label.trim().chars().take(60).collect();
+        if !label.is_empty() {
+            args.push("--label".into());
+            args.push(label);
+        }
+    }
+    c
 }
 
 /// Config-id prefix for the project-scope servers of `root`, so two projects
@@ -2671,5 +2828,145 @@ mod url_alias_tests {
                 _ => panic!("expected remote transport"),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bundled_browser_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Stdio server with tool `click`; `tools/call` answers with the `--label`
+    /// it was started with, so a test can tell which session served a call.
+    const LABEL_SERVER: &str = r#"label=""
+while [ $# -gt 0 ]; do [ "$1" = "--label" ] && label="$2"; shift; done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"click"}]}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"label":"%s"}}\n' "$id" "$label" ;;
+  esac
+done
+"#;
+
+    fn setup() -> (PathBuf, PathBuf, Arc<Mutex<McpManager>>) {
+        let base = std::env::temp_dir().join(format!("rustic-bundled-{}", uuid::Uuid::new_v4()));
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = base.join("server.sh");
+        std::fs::write(&script, LABEL_SERVER).unwrap();
+        let pool = json!({"mcpServers": {"chrome": {"command": "sh", "args": [script.to_string_lossy(), "--label", "pool"]}}});
+        let pool_path = base.join("mcp.json");
+        std::fs::write(&pool_path, pool.to_string()).unwrap();
+        let mut mgr = McpManager::new();
+        mgr.load_scope(McpScope::User, &pool_path).unwrap();
+        mgr.set_bundled_browser(Some(McpTransport::Stdio {
+            command: "sh".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: Default::default(),
+        }));
+        let mgr = Arc::new(Mutex::new(mgr));
+        McpManager::tools_for_turn(&mgr, &root);
+        (base, root, mgr)
+    }
+
+    #[test]
+    fn bundled_browser_is_kept_out_of_files_and_wins_name_clashes() {
+        let (base, root, mgr) = setup();
+        let m = mgr.lock().unwrap();
+        assert!(m.bundled_browser_enabled());
+        assert_eq!(
+            m.server_for_tool(Some(&root), "click").as_deref(),
+            Some(BUNDLED_BROWSER_ID)
+        );
+        assert!(m
+            .effective_ids_for_project(&root)
+            .contains(&BUNDLED_BROWSER_ID.to_string()));
+        assert!(m.path_for(McpScope::Bundled).is_none());
+        assert!(m
+            .list_pool_servers_with_status()
+            .iter()
+            .all(|s| s.config.scope != McpScope::Bundled));
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("mcp.json")).unwrap()).unwrap();
+        let keys: Vec<&String> = saved["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            vec!["chrome"],
+            "bundled server never written to mcp.json"
+        );
+        drop(m);
+        mgr.lock().unwrap().set_bundled_browser(None);
+        assert_eq!(
+            mgr.lock()
+                .unwrap()
+                .server_for_tool(Some(&root), "click")
+                .as_deref(),
+            Some("user-chrome")
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn each_task_gets_its_own_labelled_session_and_release_drops_it() {
+        let (base, root, mgr) = setup();
+        let call = |task: &'static str, label: &'static str| {
+            let mgr = Arc::clone(&mgr);
+            let root = root.clone();
+            async move {
+                crate::task::executor::call_mcp_tool(
+                    &mgr,
+                    "click",
+                    json!({}),
+                    &[],
+                    &root,
+                    Some((task, label)),
+                )
+                .await
+            }
+        };
+        let a = call("task-a", "Fix login").await;
+        let b = call("task-b", "Write docs").await;
+        let sub = call("task-a/helper", "Fix login / helper").await;
+        assert!(
+            a.content.contains("Fix login") && !a.content.contains("helper"),
+            "{}",
+            a.content
+        );
+        assert!(b.content.contains("Write docs"), "{}", b.content);
+        assert!(
+            sub.content.contains("Fix login / helper"),
+            "{}",
+            sub.content
+        );
+        let shared =
+            crate::task::executor::call_mcp_tool(&mgr, "click", json!({}), &[], &root, None).await;
+        assert!(
+            !shared.content.contains("Fix login"),
+            "no session → shared client: {}",
+            shared.content
+        );
+        {
+            let m = mgr.lock().unwrap();
+            assert_eq!(
+                m.tasks_with_sessions(),
+                vec!["task-a", "task-a/helper", "task-b"]
+            );
+            assert!(m.task_client(BUNDLED_BROWSER_ID, "task-a").is_some());
+        }
+        assert_eq!(
+            mgr.lock().unwrap().release_task_clients("task-a"),
+            2,
+            "task and its sub-agent"
+        );
+        assert_eq!(mgr.lock().unwrap().tasks_with_sessions(), vec!["task-b"]);
+        let again = call("task-a", "Fix login").await;
+        assert!(
+            again.content.contains("Fix login"),
+            "reconnects on demand: {}",
+            again.content
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -56,9 +56,9 @@ pub use skills::{
     skill_body, SkillDef, SkillScope,
 };
 pub use system_prompt::{
-    build_project_tree_block, build_subagent_prompt, build_system_prompt, hub_addendum,
-    is_project_tree_block, issue_reporting_addendum, models_from_providers, plan_mode_addendum,
-    shell_env, PROJECT_TREE_CLOSE, PROJECT_TREE_OPEN,
+    browser_addendum, build_project_tree_block, build_subagent_prompt, build_system_prompt,
+    hub_addendum, is_project_tree_block, issue_reporting_addendum, models_from_providers,
+    plan_mode_addendum, shell_env, PROJECT_TREE_CLOSE, PROJECT_TREE_OPEN,
 };
 pub use task::condense::{
     is_condense_artifact_blocks, is_condense_artifact_json, is_condense_artifact_values,

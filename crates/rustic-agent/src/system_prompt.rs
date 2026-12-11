@@ -454,6 +454,20 @@ per task and never more than one per problem. Carry on with the user's task afte
 issue links you filed in your final summary. Never file issues about the user's own project.\n"
 }
 
+/// System-prompt section present while the bundled Automedon browser is
+/// installed: it is the default for browser work (user decision, Dec 2026).
+pub fn browser_addendum() -> &'static str {
+    "\n\n## Browser\n\
+\n\
+Rustic has a built-in browser (Automedon; its tools are `open_tab`, `snapshot`, `click`, `fill`, `list_tabs`, \
+`list_profiles` and the rest of that set). Use it for any task that needs a real browser, unless the user names \
+another browser tool or MCP server. Each chat gets its own browser session: open your own tab with `open_tab`; \
+other chats' tabs are visible but not yours to act on. Logins persist per profile, so check `saved_tabs` before \
+asking the user to sign in again, and use the profile the user names (`list_profiles`, `open_tab` with \
+`profile`). The browser opens on the first call; don't start it any other way. Its tools are deferred: load \
+them first with `tool_search` (e.g. `select:open_tab,snapshot,click,fill,list_tabs`).\n"
+}
+
 /// System-prompt section for tasks in the Rustic-Agent hub (the "All" entry).
 /// `roster` is one `- name — path` line per project; it only changes when a
 /// project is added or removed, so it stays inside the cached prefix.

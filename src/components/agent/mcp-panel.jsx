@@ -220,6 +220,9 @@ export function McpPanel() {
                   className="flex items-center gap-1.5 rounded border border-border bg-muted/30 px-2 py-1.5 text-xs"
                 >
                   <span className="font-mono">{s.name || s.id}</span>
+                  {s.scope === 'bundled' && (
+                    <Badge variant="secondary" className="h-4 text-[10px]">built in</Badge>
+                  )}
                   {s.status && (
                     <Badge variant="outline" className="h-4 gap-1 text-[10px]">
                       {s.status.state === 'connecting' && <Loader2 className="size-2.5 animate-spin" />}
@@ -239,15 +242,17 @@ export function McpPanel() {
                     >
                       <Play className="size-3" />
                     </Button>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-6"
-                      title="Remove"
-                      onClick={() => remove(s.id || s.name)}
-                    >
-                      <Trash2 className="size-3" />
-                    </Button>
+                    {s.scope !== 'bundled' && (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="size-6"
+                        title="Remove"
+                        onClick={() => remove(s.id || s.name)}
+                      >
+                        <Trash2 className="size-3" />
+                      </Button>
+                    )}
                   </div>
                 </li>
               ))}

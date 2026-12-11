@@ -66,6 +66,10 @@ pub fn bootstrap(
     }
 
     hydrate_config_and_secrets(&state, secrets);
+    // Server build: the browser runs headless (no display on a VM).
+    if let Some(bin) = crate::browser::apply(&state, data_dir, true) {
+        tracing::info!(medon = %bin.display(), "bundled browser available");
+    }
 
     if let Ok(Some(tok)) = secrets.get(GIT_TOKEN_ACCOUNT) {
         *state.git_token.lock_safe() = Some(tok);

@@ -1391,7 +1391,15 @@ async fn spawn_subagent_inner(
     // Sub-agents use a lean, dedicated prompt (~700 tokens) rather than the parent's
     // full prompt. The parent prompt's 10-20k-token cache prefix was causing
     // expensive cache_creation writes on every TTL boundary inside long sub-agent runs.
-    let sub_system_prompt = crate::system_prompt::build_subagent_prompt();
+    let mut sub_system_prompt = crate::system_prompt::build_subagent_prompt();
+    let browser_on = context.mcp_manager.as_ref().is_some_and(|m| {
+        m.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bundled_browser_enabled()
+    });
+    if browser_on {
+        sub_system_prompt.push_str(crate::system_prompt::browser_addendum());
+    }
     let _unused_parent_prompt = &chosen_config.system_prompt;
 
     // Thinking disabled for sub-agents (thinking_budget=0): extended reasoning on
@@ -1510,6 +1518,14 @@ async fn spawn_subagent_inner(
     let child_ai_config = Arc::clone(&context.ai_config);
     let child_tool_config = Arc::clone(&context.tool_config);
     let child_mcp_manager = context.mcp_manager.clone();
+    let child_session_label = {
+        let parent = if context.session_label.trim().is_empty() {
+            context.task_id.as_str()
+        } else {
+            context.session_label.as_str()
+        };
+        format!("{} / {}", parent, agent_id)
+    };
     let child_mcp_tool_defs = context.mcp_tool_defs.clone();
     let child_mcp_read_only_tools = Arc::clone(&context.mcp_read_only_tools);
     let child_subagent_registry = Arc::clone(&context.subagent_registry);
@@ -1682,6 +1698,7 @@ async fn spawn_subagent_inner(
             permission_broker: child_permission_broker,
             event_tx: child_event_tx,
             task_id: format!("{}/{}", parent_task_id, agent_id_clone),
+            session_label: child_session_label,
             file_lock: child_file_lock,
             file_read_registry: std::sync::Arc::new(crate::tools::FileReadRegistry::new()),
             mcp_manager: child_mcp_manager,
@@ -1832,6 +1849,16 @@ async fn spawn_subagent_inner(
             "[spawn] calling run_turn for child"
         );
         let result = executor.run_turn(&mut messages, &child_context).await;
+        // A finished sub-agent's browser tabs go back to the user.
+        if let Some(mgr) = child_context.mcp_manager.as_ref() {
+            let (mgr, id) = (Arc::clone(mgr), child_context.task_id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                mgr.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release_task_clients(&id);
+            })
+            .await;
+        }
         tracing::warn!(
             "[subagent] '{}' run_turn finished: {}",
             agent_id_clone,

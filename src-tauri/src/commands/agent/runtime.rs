@@ -150,6 +150,7 @@ pub fn abort_task(
     // survive turn boundaries for the park/auto-resume flow), so an explicit
     // user abort has to signal each of them directly.
     let children_signalled = state.subagent_registry.cancel_all_for_task(&task_id);
+    rustic_app::browser::release_task(state.inner(), &task_id);
     if children_signalled > 0 {
         tracing::info!(
             task = %task_id,

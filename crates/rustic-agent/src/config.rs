@@ -653,6 +653,9 @@ pub struct ToolConfig {
     pub web_fetch: WebFetchConfig,
     #[serde(default)]
     pub media: MediaConfig,
+    /// Opt-out for the bundled Automedon browser (on by default when `medon` is found).
+    #[serde(default)]
+    pub disable_browser: bool,
 }
 
 impl ToolConfig {

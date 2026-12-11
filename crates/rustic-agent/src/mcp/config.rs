@@ -11,6 +11,9 @@ pub enum McpScope {
     User,
     /// Per-project `.mcp.json` in the project root. Committed to source control.
     Project,
+    /// Shipped with Rustic and defined in code (the Automedon browser). Never
+    /// written to any `mcp.json`, so cloud sync and project files never carry it.
+    Bundled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
