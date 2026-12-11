@@ -53,6 +53,10 @@ pub async fn dispatch(
         "remove_ai_provider" => remove_ai_provider(ctx, args),
         "get_tool_config" => get_tool_config(ctx),
         "set_tool_config" => set_tool_config(ctx, args),
+        "medon_status" => medon_status(ctx).await,
+        "medon_list_profiles" => ok(rustic_app::browser::list_profiles(&ctx.data_dir())),
+        "medon_profile_op" => medon_profile_op(ctx, args).await,
+        "medon_set_enabled" => medon_set_enabled(ctx, args),
         "set_subagent_config" => set_subagent_config(ctx, args),
         "clear_subagent_config" => clear_subagent_config(ctx),
         "set_model_capabilities" => set_model_capabilities(ctx, args),
@@ -403,6 +407,62 @@ fn set_tool_config(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError>
     db.set_setting("tool_config", &json)
         .map_err(|e| e.to_string())?;
     drop(db);
+    rustic_app::browser::apply(ctx.state(), &ctx.data_dir(), true);
+    ok(())
+}
+
+/// Settings → Browser status (runs `medon --version`, so off the async runtime).
+async fn medon_status(ctx: &ServerContext) -> Result<Value, ApiError> {
+    let c = ctx.clone();
+    let s =
+        tokio::task::spawn_blocking(move || rustic_app::browser::status(c.state(), &c.data_dir()))
+            .await
+            .map_err(|e| e.to_string())?;
+    ok(s)
+}
+
+#[derive(Deserialize)]
+struct BrowserProfileOpArg {
+    op: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// Create / rename / delete a browser profile through the (headless) browser.
+async fn medon_profile_op(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
+    let a: BrowserProfileOpArg = parse(args)?;
+    let tool = match a.op.as_str() {
+        "create" => "create_profile",
+        "rename" => "rename_profile",
+        "delete" => "delete_profile",
+        _ => return Err(format!("unknown profile op {}", a.op).into()),
+    };
+    let dir = ctx.data_dir();
+    let out = tokio::task::spawn_blocking(move || {
+        rustic_app::browser::run_tool(&dir, true, tool, a.args)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    ok(out)
+}
+
+#[derive(Deserialize)]
+struct BrowserEnabledArg {
+    enabled: bool,
+}
+
+fn medon_set_enabled(ctx: &ServerContext, args: &Value) -> Result<Value, ApiError> {
+    let a: BrowserEnabledArg = parse(args)?;
+    let json = {
+        let mut agent = ctx.state().agent.lock_safe();
+        agent.tool_config.disable_browser = !a.enabled;
+        serde_json::to_string(&agent.tool_config).map_err(|e| e.to_string())?
+    };
+    ctx.state()
+        .db
+        .lock_safe()
+        .set_setting("tool_config", &json)
+        .map_err(|e| e.to_string())?;
     rustic_app::browser::apply(ctx.state(), &ctx.data_dir(), true);
     ok(())
 }

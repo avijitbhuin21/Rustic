@@ -4019,6 +4019,64 @@ pub fn set_tool_config(
     Ok(())
 }
 
+/// Settings → Browser: binary, running state and chats holding sessions.
+#[tauri::command(async)]
+pub fn medon_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<rustic_app::browser::BrowserStatus, String> {
+    let dir = crate::app_paths::app_data_dir(&app).map_err(|e| e.to_string())?;
+    Ok(rustic_app::browser::status(state.inner(), &dir))
+}
+
+/// Settings → Browser: profiles read from disk (never starts the browser).
+#[tauri::command(async)]
+pub fn medon_list_profiles(
+    app: AppHandle,
+) -> Result<Vec<rustic_app::browser::BrowserProfile>, String> {
+    let dir = crate::app_paths::app_data_dir(&app).map_err(|e| e.to_string())?;
+    Ok(rustic_app::browser::list_profiles(&dir))
+}
+
+/// Settings → Browser: create / rename / delete a profile through the browser.
+#[tauri::command(async)]
+pub fn medon_profile_op(
+    app: AppHandle,
+    op: String,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    let tool = match op.as_str() {
+        "create" => "create_profile",
+        "rename" => "rename_profile",
+        "delete" => "delete_profile",
+        _ => return Err(format!("unknown profile op {op}")),
+    };
+    let dir = crate::app_paths::app_data_dir(&app).map_err(|e| e.to_string())?;
+    rustic_app::browser::run_tool(&dir, false, tool, args)
+}
+
+/// Settings → Browser: turn the bundled browser on or off.
+#[tauri::command(async)]
+pub fn medon_set_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let json = {
+        let mut agent = state.agent.lock_safe();
+        agent.tool_config.disable_browser = !enabled;
+        serde_json::to_string(&agent.tool_config).map_err(|e| e.to_string())?
+    };
+    state
+        .db
+        .lock_safe()
+        .set_setting("tool_config", &json)
+        .map_err(|e| e.to_string())?;
+    let dir = crate::app_paths::app_data_dir(&app).map_err(|e| e.to_string())?;
+    rustic_app::browser::apply(state.inner(), &dir, false);
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub fn remove_ai_provider(state: State<'_, AppState>, provider_key: String) -> Result<(), String> {
     let mut agent = state.agent.lock_safe();

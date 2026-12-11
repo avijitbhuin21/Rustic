@@ -76,9 +76,290 @@ pub fn release_task(state: &AppState, task_id: &str) {
     mcp.lock_safe().release_task_clients(&task_id);
 }
 
+/// What Settings → Browser shows.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BrowserStatus {
+    pub enabled: bool,
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    /// A shared browser is running for this profiles folder.
+    pub running: bool,
+    pub profiles_root: String,
+    /// Chats (task id + title) that currently hold a browser session.
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionInfo {
+    pub task_id: String,
+    pub title: String,
+}
+
+/// One browser profile as stored on disk by medon.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BrowserProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub last_used: u64,
+}
+
+/// Binary, version, running state and chats holding sessions.
+pub fn status(state: &AppState, data_dir: &Path) -> BrowserStatus {
+    let (disabled, mcp) = {
+        let agent = state.agent.lock_safe();
+        (
+            agent.tool_config.disable_browser,
+            std::sync::Arc::clone(&agent.mcp_manager),
+        )
+    };
+    let bin = find_binary();
+    let version = bin.as_deref().and_then(|b| {
+        let out = std::process::Command::new(b)
+            .arg("--version")
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    });
+    let root = profiles_root(data_dir);
+    let ids = mcp.lock_safe().tasks_with_sessions();
+    let sessions = {
+        let agent = state.agent.lock_safe();
+        ids.into_iter()
+            .map(|id| {
+                let (main, sub) = id
+                    .split_once('/')
+                    .map(|(m, s)| (m, Some(s)))
+                    .unwrap_or((id.as_str(), None));
+                let title = agent
+                    .tasks
+                    .get(main)
+                    .map(|t| t.info.title.clone())
+                    .unwrap_or_default();
+                let title = match sub {
+                    Some(s) => format!("{title} / {s}"),
+                    None => title,
+                };
+                SessionInfo {
+                    task_id: id.clone(),
+                    title,
+                }
+            })
+            .collect()
+    };
+    BrowserStatus {
+        enabled: !disabled && bin.is_some(),
+        binary: bin.map(|b| b.to_string_lossy().into_owned()),
+        version,
+        running: is_running(&root),
+        profiles_root: root.to_string_lossy().into_owned(),
+        sessions,
+    }
+}
+
+/// True when the browser's discovery file points at a live endpoint.
+fn is_running(root: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("mcp.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let url = v["url"].as_str().unwrap_or_default();
+    let host = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    host.parse::<std::net::SocketAddr>().ok().is_some_and(|a| {
+        std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(300)).is_ok()
+    })
+}
+
+/// Profiles read from disk (default first), without starting the browser.
+pub fn list_profiles(data_dir: &Path) -> Vec<BrowserProfile> {
+    let root = profiles_root(data_dir);
+    let read = |p: PathBuf| -> Option<BrowserProfile> {
+        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    };
+    let mut out = vec![read(root.join("profile.json"))
+        .map(|mut p| {
+            p.id = "default".into();
+            p
+        })
+        .unwrap_or(BrowserProfile {
+            id: "default".into(),
+            name: "Default".into(),
+            owner: None,
+            color: None,
+            created: 0,
+            last_used: 0,
+        })];
+    if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
+        let mut extra: Vec<BrowserProfile> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = read(e.path().join("profile.json"))?;
+                (e.file_name().to_string_lossy() == p.id && p.id != "default").then_some(p)
+            })
+            .collect();
+        extra.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.extend(extra);
+    }
+    out
+}
+
+/// Runs one browser tool through a short-lived session labelled "Rustic settings"
+/// (starts the shared browser if needed). Returns the tool's text, or its error.
+pub fn run_tool(
+    data_dir: &Path,
+    headless: bool,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    let bin = find_binary().ok_or("the browser (medon) is not installed")?;
+    let McpTransport::Stdio {
+        command,
+        args: mut cmd_args,
+        ..
+    } = transport(&bin, data_dir, headless)
+    else {
+        unreachable!()
+    };
+    cmd_args.extend(["--label".into(), "Rustic settings".into()]);
+    let mut child = std::process::Command::new(command)
+        .args(cmd_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start medon: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut lines = std::io::BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
+    let mut rpc = |id: u64,
+                   method: &str,
+                   params: serde_json::Value|
+     -> Result<serde_json::Value, String> {
+        let msg =
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{msg}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        for line in lines.by_ref() {
+            let v: serde_json::Value =
+                serde_json::from_str(&line.map_err(|e| e.to_string())?).unwrap_or_default();
+            if v["id"] == id {
+                return Ok(v);
+            }
+        }
+        Err("the browser closed the connection".into())
+    };
+    rpc(
+        1,
+        "initialize",
+        serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "Rustic", "version": env!("CARGO_PKG_VERSION") } }),
+    )?;
+    let v = rpc(
+        2,
+        "tools/call",
+        serde_json::json!({ "name": tool, "arguments": args }),
+    );
+    drop(rpc);
+    drop(stdin);
+    let _ = child.wait();
+    let v = v?;
+    if let Some(e) = v["error"]["message"].as_str() {
+        return Err(e.to_string());
+    }
+    let text: String = v["result"]["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if v["result"]["isError"].as_bool() == Some(true) {
+        return Err(text);
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs MEDON_BIN (a medon build); run with --ignored"]
+    fn profile_round_trip_through_real_medon() {
+        if find_binary().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustic-browser-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            list_profiles(&dir).len(),
+            1,
+            "only the default before anything runs"
+        );
+        assert!(!is_running(&profiles_root(&dir)));
+        run_tool(
+            &dir,
+            true,
+            "create_profile",
+            serde_json::json!({ "name": "Work", "owner": "Priya" }),
+        )
+        .unwrap();
+        let after = list_profiles(&dir);
+        let work = after
+            .iter()
+            .find(|p| p.name == "Work")
+            .expect("created profile listed from disk");
+        assert_eq!(work.owner.as_deref(), Some("Priya"));
+        assert!(
+            is_running(&profiles_root(&dir)),
+            "the browser was started lazily"
+        );
+        run_tool(
+            &dir,
+            true,
+            "rename_profile",
+            serde_json::json!({ "profile": "Priya", "name": "Office" }),
+        )
+        .unwrap();
+        assert!(list_profiles(&dir).iter().any(|p| p.name == "Office"));
+        let err = run_tool(
+            &dir,
+            true,
+            "delete_profile",
+            serde_json::json!({ "profile": "default" }),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        run_tool(
+            &dir,
+            true,
+            "delete_profile",
+            serde_json::json!({ "profile": "Office" }),
+        )
+        .unwrap();
+        assert_eq!(list_profiles(&dir).len(), 1);
+        let _ = run_tool(
+            &dir,
+            true,
+            "close_browser",
+            serde_json::json!({ "force": true }),
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn transport_uses_lazy_attach_and_profiles_root() {

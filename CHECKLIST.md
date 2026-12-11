@@ -8,7 +8,7 @@ Open work only. Completed items are removed (git history keeps the record). Mark
 
 ## Automedon browser integration (design: `docs/automedon-integration.md`)
 
-- [ ] Settings → Browser: on/off (`ToolConfig.disable_browser` exists, no UI yet), binary status, profiles, chats holding tabs; desktop visible-window run in the built app
+- [ ] Browser in the built desktop app: visible window, Settings → Browser tab, two chats with their own tabs
 - [ ] Session label follows a chat rename (sessions keep the title they started with; `set_session_label` exists in medon)
 - [ ] CLI agents: Claude Code `--mcp-config`, Codex `-c mcp_servers.…` (live test), Antigravity (probe first)
 - [ ] Shipping: CI downloads pinned medon per target (`externalBin`); server image with headless medon

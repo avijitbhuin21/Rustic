@@ -2,7 +2,7 @@ import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   X, Settings2, Code2, Paintbrush, Keyboard, Sparkles, Search,
-  Wrench, Library, Gauge, ChevronRight,
+  Wrench, Library, Gauge, ChevronRight, Globe,
 } from 'lucide-react';
 import { GithubIcon } from '@/components/github/icon';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -19,6 +19,7 @@ import {
   AgentProvidersTab, AgentToolsTab, AgentLibraryTab, AgentModelsTab, AgentGithubTab,
 } from './agent-settings';
 import { ShortcutsSettings } from './shortcuts-settings';
+import { BrowserSettings } from './browser-settings';
 import { useBreakpoint } from '@/lib/use-breakpoint';
 
 const NAV_GROUPS = [
@@ -36,6 +37,7 @@ const NAV_GROUPS = [
     items: [
       { id: 'agent-providers', label: 'Providers',       icon: Sparkles },
       { id: 'agent-tools',     label: 'Tools & MCP',     icon: Wrench   },
+      { id: 'browser',         label: 'Browser',         icon: Globe    },
       { id: 'agent-library',   label: 'Library',         icon: Library  },
       { id: 'agent-models',    label: 'Models & Budget', icon: Gauge    },
       ...(IS_WEB ? [{ id: 'agent-github', label: 'GitHub', icon: GithubIcon }] : []),
@@ -51,6 +53,7 @@ const TAB_LABELS = Object.fromEntries(TABS.map((t) => [t.id, t.label]));
 // salient terms as keywords. Anchors must match the data-settings-anchor slugs
 // emitted by Section / SettingsSection (lowercased title, non-alnum → '-').
 const SEARCH_INDEX = [
+  { tab: 'browser', section: 'Browser', anchor: 'browser', keywords: ['Browser', 'Automedon', 'Built-in browser', 'Profiles', 'Logins', 'Tabs'] },
   { tab: 'general', section: 'Auto Save & UI', anchor: 'auto-save-ui', keywords: ['Auto Save', 'Auto Save Delay', 'UI Scale', 'Zoom'] },
   { tab: 'general', section: 'Startup', anchor: 'startup', keywords: ['Restore last session', 'Confirm before quit'] },
   { tab: 'general', section: 'Session & Power', anchor: 'session-power', keywords: ['Keep session alive', 'Idle timeout', 'Logout'], web: true },
@@ -147,6 +150,7 @@ function tabContent(id) {
     case 'shortcuts':       return <ShortcutsSettings />;
     case 'agent-providers': return <AgentProvidersTab />;
     case 'agent-tools':     return <AgentToolsTab />;
+    case 'browser':         return <BrowserSettings />;
     case 'agent-library':   return <AgentLibraryTab />;
     case 'agent-models':    return <AgentModelsTab />;
     case 'agent-github':    return <AgentGithubTab />;
