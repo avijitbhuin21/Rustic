@@ -329,6 +329,15 @@ pub struct LaunchPlan {
     pub preassigned_session_id: Option<String>,
 }
 
+/// The built-in browser for one CLI launch: medon's command line, plus the
+/// MCP config file written for Claude Code (`--mcp-config`).
+#[derive(Debug, Clone)]
+pub struct BrowserLaunch {
+    pub command: String,
+    pub args: Vec<String>,
+    pub claude_config: Option<std::path::PathBuf>,
+}
+
 /// Build the command line + PTY environment for one external agent launch.
 ///
 /// `pty_key` is the correlation token written into `RUSTIC_PTY_ID`;
@@ -348,6 +357,7 @@ pub fn build_launch_plan(
     claude_settings_path: Option<&Path>,
     launcher: Option<&Path>,
     bypass_hook_trust: bool,
+    browser: Option<&BrowserLaunch>,
 ) -> LaunchPlan {
     let q = |s: &str| shell.quote(s);
     let mut parts: Vec<String> = vec![invocation(kind, shell, launcher)];
@@ -366,6 +376,20 @@ pub fn build_launch_plan(
         // only Rustic's. A global flag, so it has to precede `resume`.
         if bypass_hook_trust {
             parts.push("--dangerously-bypass-hook-trust".into());
+        }
+        // The built-in browser as a launch-only MCP server (never written to
+        // the user's ~/.codex/config.toml). JSON strings/arrays are valid TOML.
+        if let Some(b) = browser {
+            parts.push("-c".into());
+            parts.push(q(&format!(
+                "mcp_servers.browser.command={}",
+                serde_json::Value::from(b.command.clone())
+            )));
+            parts.push("-c".into());
+            parts.push(q(&format!(
+                "mcp_servers.browser.args={}",
+                serde_json::Value::from(b.args.clone())
+            )));
         }
     }
 
@@ -406,6 +430,16 @@ pub fn build_launch_plan(
             parts.push("--dangerously-skip-permissions".into());
         }
         _ => {}
+    }
+
+    // Claude Code: the browser comes from a Rustic-written MCP config file.
+    // `--mcp-config` takes several values, so it must be followed by an
+    // option: `--session-id` / `--resume` always come next.
+    if let (AgentKind::Claude, Some(path)) =
+        (kind, browser.and_then(|b| b.claude_config.as_deref()))
+    {
+        parts.push("--mcp-config".into());
+        parts.push(q(&path.to_string_lossy()));
     }
 
     match (kind, mode) {
@@ -521,6 +555,7 @@ mod tests {
             Some(Path::new("/cfg/claude.json")),
             None,
             false,
+            None,
         )
     }
 
@@ -535,6 +570,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -549,7 +585,71 @@ mod tests {
             None,
             Some(Path::new(launcher)),
             false,
+            None,
         )
+    }
+
+    #[test]
+    fn browser_reaches_claude_and_codex_only() {
+        let b = BrowserLaunch {
+            command: "/apps/medon".into(),
+            args: vec![
+                "attach".into(),
+                "--launch".into(),
+                "--label".into(),
+                "My chat".into(),
+            ],
+            claude_config: Some(std::path::PathBuf::from("/cfg/browser-mcp-1.json")),
+        };
+        let line = |kind, mode: LaunchMode| {
+            build_launch_plan(
+                kind,
+                &mode,
+                AgentPermissionMode::Edit,
+                ShellKind::Posix,
+                "pty-1",
+                Path::new("/spool"),
+                None,
+                None,
+                false,
+                Some(&b),
+            )
+            .command_line
+        };
+        let new = || LaunchMode::New {
+            prompt: Some("hi".into()),
+        };
+        let resume = || LaunchMode::Resume {
+            external_session_id: "abc".into(),
+        };
+
+        let c = line(AgentKind::Claude, new());
+        let at = c.find("--mcp-config").expect("claude gets the config file");
+        assert!(c.contains("/cfg/browser-mcp-1.json"), "{c}");
+        // Variadic flag: the next token must be an option, never the prompt.
+        let after = &c[at..];
+        assert!(
+            after.split_whitespace().nth(2).unwrap().starts_with("--"),
+            "{c}"
+        );
+        assert!(line(AgentKind::Claude, resume()).contains("--mcp-config"));
+
+        let x = line(AgentKind::Codex, resume());
+        assert!(
+            x.contains(r#"mcp_servers.browser.command="/apps/medon""#),
+            "{x}"
+        );
+        assert!(
+            x.contains(r#"mcp_servers.browser.args=["attach","--launch","--label","My chat"]"#),
+            "{x}"
+        );
+        assert!(
+            x.find("mcp_servers.browser").unwrap() < x.find(" resume ").unwrap(),
+            "{x}"
+        );
+
+        let a = line(AgentKind::Antigravity, new());
+        assert!(!a.contains("mcp"), "{a}");
     }
 
     #[test]
@@ -565,6 +665,7 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
             )
             .command_line
         };

@@ -195,6 +195,27 @@ pub fn prepare(
 
     let claude_settings =
         matches!(agent, AgentKind::Claude).then_some(paths.claude_settings.as_path());
+    // The built-in browser, as this CLI session's own browser session. Codex
+    // takes it as `-c` overrides; Claude Code from a config file. Antigravity
+    // only reads MCP servers from the user's global config (probed on agy
+    // 1.5.26), which Rustic never edits, so it gets none.
+    let browser_label = existing
+        .as_ref()
+        .and_then(|r| r.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| agent.label().to_string());
+    let browser = match agent {
+        AgentKind::Antigravity => None,
+        _ => crate::browser::cli_browser(app_data_dir, &browser_label).map(|(command, args)| {
+            let claude_config = matches!(agent, AgentKind::Claude).then(|| {
+                let p = paths.root.join(format!("browser-mcp-{row_id}.json"));
+                let body = serde_json::json!({ "mcpServers": { "browser": { "command": command, "args": args } } });
+                let _ = std::fs::write(&p, body.to_string());
+                p
+            });
+            super::BrowserLaunch { command, args, claude_config }
+        }),
+    };
     let plan = build_launch_plan(
         agent,
         &mode,
@@ -205,6 +226,7 @@ pub fn prepare(
         claude_settings,
         resolved.as_ref().map(|r| r.path.as_path()),
         matches!(agent, AgentKind::Codex) && activity_hooks,
+        browser.as_ref(),
     );
 
     if existing.is_some() {

@@ -52,6 +52,32 @@ RUN for i in 1 2 3 4 5; do \
     done; \
     test -f target/release/rustic-server
 
+# ---- stage 2b: medon (built-in browser), optional --------------------------
+# The Automedon repo is private: build with `--secret id=automedon_token,env=AUTOMEDON_TOKEN`
+# to include the browser. Without the secret the image still builds and the
+# server simply runs without the built-in browser.
+FROM debian:bookworm-slim AS medon
+ARG MEDON_VERSION=0.2.1
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=secret,id=automedon_token,required=false set -eu; \
+    mkdir -p /out; \
+    if [ -s /run/secrets/automedon_token ]; then \
+      T="$(cat /run/secrets/automedon_token)"; \
+      API="https://api.github.com/repos/avijitbhuin21/automedon/releases/tags/v${MEDON_VERSION}"; \
+      for f in medon-linux-x64.tar.gz medon-linux-x64.tar.gz.sha256; do \
+        id="$(curl -fsSL -H "Authorization: Bearer $T" "$API" | jq -r --arg n "$f" '.assets[] | select(.name==$n) | .id')"; \
+        curl -fsSL -H "Authorization: Bearer $T" -H 'Accept: application/octet-stream' \
+          "https://api.github.com/repos/avijitbhuin21/automedon/releases/assets/$id" -o "/tmp/$f"; \
+      done; \
+      cd /tmp && echo "$(cut -d' ' -f1 medon-linux-x64.tar.gz.sha256)  medon-linux-x64.tar.gz" | sha256sum -c -; \
+      tar -xzf medon-linux-x64.tar.gz -C /tmp; \
+      find /tmp -type f -name medon -exec cp {} /out/medon \; ; \
+      chmod +x /out/medon; \
+    else \
+      echo "no automedon_token secret: building without the built-in browser"; \
+    fi
+
 # ---- stage 3: runtime -------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 # Pinned toolchain versions + checksums (previously fetched "latest"
@@ -79,6 +105,7 @@ RUN apt-get update \
         build-essential pkg-config \
         python3 python3-venv python3-pip python3-dev python-is-python3 pipx \
         chromium fonts-liberation fonts-noto-color-emoji \
+        libwebkit2gtk-4.1-0 xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
 # Node.js — pinned LTS release, checksum-verified against nodejs.org's
 # published SHASUMS256.txt. The official tarball bundles npm + corepack and
@@ -167,6 +194,12 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 WORKDIR /app
 COPY --from=server /build/target/release/rustic-server /usr/local/bin/rustic-server
 COPY --from=web   /app/dist /app/dist
+# Built-in browser (empty when built without the automedon_token secret).
+# medon is headless here; WebKitGTK still needs an X display, which the
+# entrypoint provides with Xvfb (DISPLAY=:99).
+COPY --from=medon /out/ /opt/medon/
+ENV MEDON_BIN=/opt/medon/medon \
+    DISPLAY=:99
 
 # CHROME_BIN lets the BrowserManager find Chromium without a PATH scan. The
 # browser profile lives under the mounted data volume (/data/browser-profile)

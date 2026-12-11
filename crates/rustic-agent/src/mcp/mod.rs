@@ -414,6 +414,39 @@ impl McpManager {
         }
     }
 
+    /// Renames the browser sessions of `task_id` (and its sub-agents, as
+    /// "<label> / <agent>") on a background thread, so tab badges follow a
+    /// chat rename. Returns how many sessions were relabelled.
+    pub fn relabel_task(&self, task_id: &str, label: &str) -> usize {
+        let sub = format!("{task_id}/");
+        let targets: Vec<(SharedClient, String)> = self
+            .task_clients
+            .iter()
+            .filter_map(|((_, t), c)| {
+                let l = if t == task_id {
+                    label.to_string()
+                } else {
+                    format!("{} / {}", label, t.strip_prefix(&sub)?)
+                };
+                Some((Arc::clone(c), l))
+            })
+            .collect();
+        let n = targets.len();
+        if n > 0 {
+            std::thread::spawn(move || {
+                for (client, l) in targets {
+                    let l: String = l.trim().chars().take(60).collect();
+                    if l.is_empty() {
+                        continue;
+                    }
+                    let mut c = client.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = c.call_tool("set_session_label", serde_json::json!({ "label": l }));
+                }
+            });
+        }
+        n
+    }
+
     /// Task ids that currently hold a bundled-server session.
     pub fn tasks_with_sessions(&self) -> Vec<String> {
         let mut v: Vec<String> = self.task_clients.keys().map(|(_, t)| t.clone()).collect();
@@ -2845,6 +2878,9 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{}}}\n' "$id" ;;
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"click"}]}}\n' "$id" ;;
+    *'"set_session_label"'*)
+      label=$(printf '%s' "$line" | sed -n 's/.*"label":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"label":"%s"}}\n' "$id" "$label" ;;
     *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"label":"%s"}}\n' "$id" "$label" ;;
   esac
 done
@@ -2966,6 +3002,21 @@ done
             again.content.contains("Fix login"),
             "reconnects on demand: {}",
             again.content
+        );
+        let _ = call("task-a/helper", "Fix login / helper").await;
+        assert_eq!(mgr.lock().unwrap().relabel_task("task-a", "Fix signup"), 2);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let a2 = call("task-a", "ignored").await;
+        let sub2 = call("task-a/helper", "ignored").await;
+        assert!(
+            a2.content.contains("Fix signup") && !a2.content.contains("helper"),
+            "{}",
+            a2.content
+        );
+        assert!(
+            sub2.content.contains("Fix signup / helper"),
+            "{}",
+            sub2.content
         );
         let _ = std::fs::remove_dir_all(base);
     }

@@ -530,6 +530,7 @@ pub async fn send_message(
         // Read config values first (immutable access)
         let max_tokens = agent.ai_config.max_tokens;
         let temperature = agent.ai_config.temperature;
+        let mcp_for_label = Arc::clone(&agent.mcp_manager);
 
         let task = agent
             .tasks
@@ -639,6 +640,7 @@ pub async fn send_message(
                     let db = state.db.lock_safe();
                     let _ = db.update_task_title(&task_id, &title);
                 }
+                mcp_for_label.lock_safe().relabel_task(&task_id, &title);
                 let _ = app.emit(
                     "agent-title-changed",
                     AgentTitleChangedEvent {
@@ -3229,6 +3231,7 @@ pub fn rename_task(
         task.info.title = title.clone();
     }
     drop(agent);
+    rustic_app::browser::relabel_task(state.inner(), &task_id, &title);
     let db = state.db.lock_safe();
     db.update_task_title(&task_id, &title)
         .map_err(|e| e.to_string())

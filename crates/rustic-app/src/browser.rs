@@ -65,7 +65,39 @@ pub fn apply(state: &AppState, data_dir: &Path, headless: bool) -> Option<PathBu
     let bin = if disabled { None } else { find_binary() };
     let t = bin.as_deref().map(|b| transport(b, data_dir, headless));
     mcp.lock_safe().set_bundled_browser(t);
+    *active().lock_safe() = bin.clone().map(|b| (b, headless));
     bin
+}
+
+/// The binary + headless flag of the installed browser, for CLI agent launches.
+fn active() -> &'static std::sync::Mutex<Option<(PathBuf, bool)>> {
+    static A: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, bool)>>> =
+        std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+/// medon's command line for a CLI agent session labelled `label` (each CLI
+/// session is its own browser session), when the browser is installed.
+pub fn cli_browser(data_dir: &Path, label: &str) -> Option<(String, Vec<String>)> {
+    let (bin, headless) = active().lock_safe().clone()?;
+    let McpTransport::Stdio {
+        command, mut args, ..
+    } = transport(&bin, data_dir, headless)
+    else {
+        return None;
+    };
+    let label: String = label.trim().chars().take(60).collect();
+    if !label.is_empty() {
+        args.push("--label".into());
+        args.push(label);
+    }
+    Some((command, args))
+}
+
+/// A chat was renamed: its tabs show the new title.
+pub fn relabel_task(state: &AppState, task_id: &str, title: &str) {
+    let mcp = std::sync::Arc::clone(&state.agent.lock_safe().mcp_manager);
+    mcp.lock_safe().relabel_task(task_id, title);
 }
 
 /// Close a task's browser sessions (and its sub-agents'): its tabs go back to the user.

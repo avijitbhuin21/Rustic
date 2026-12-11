@@ -111,6 +111,21 @@ jobs:
         if: env.SELECTED == 'true'
         run: bun install --frozen-lockfile
 
+      # The built-in browser (Automedon's `medon`) ships as a Tauri sidecar.
+      # The Automedon repo is private: AUTOMEDON_TOKEN must be a token that can
+      # read its releases. Version pin: MEDON_VERSION in scripts/fetch-medon.mjs.
+      - name: Fetch the medon sidecar
+        if: env.SELECTED == 'true'
+        shell: bash
+        env:
+          AUTOMEDON_TOKEN: ${{ secrets.AUTOMEDON_TOKEN }}
+        run: |
+          if [ -z "$AUTOMEDON_TOKEN" ]; then
+            echo "::error::AUTOMEDON_TOKEN secret is missing; the release would ship without the built-in browser."
+            exit 1
+          fi
+          node scripts/fetch-medon.mjs ${{ matrix.rust_targets }}
+
       - name: Build and upload to the draft release
         if: env.SELECTED == 'true'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
@@ -120,7 +135,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tauriScript: bun run tauri
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} --config src-tauri/tauri.medon.conf.json
           tagName: v__VERSION__
           releaseName: 'Rustic v__VERSION__'
           releaseBody: 'Downloads for Windows, macOS (Apple Silicon and Intel) and Linux are in the assets below. The macOS build is not notarized yet: on first launch, right-click the app and choose Open.'

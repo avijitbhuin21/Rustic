@@ -8,11 +8,9 @@ Open work only. Completed items are removed (git history keeps the record). Mark
 
 ## Automedon browser integration (design: `docs/automedon-integration.md`)
 
-- [ ] Browser in the built desktop app: visible window, Settings → Browser tab, two chats with their own tabs
-- [ ] Session label follows a chat rename (sessions keep the title they started with; `set_session_label` exists in medon)
-- [ ] CLI agents: Claude Code `--mcp-config`, Codex `-c mcp_servers.…` (live test), Antigravity (probe first)
-- [ ] Shipping: CI downloads pinned medon per target (`externalBin`); server image with headless medon
-- [ ] Replace the global `agent-browser` rule (user's OK)
+- [ ] Publish Automedon v0.2.1 (first release with `medon attach --launch` + the Intel Mac asset) and add the `AUTOMEDON_TOKEN` secret to the Rustic repo (the Automedon repo is private); then a release build ships the sidecar
+- [ ] Browser in the built desktop app, by hand: Settings → Browser tab, two chats with their own tabs (sidecar placement + startup detection + visible window already verified on a debug bundle)
+- [ ] Antigravity sessions get no browser: agy 1.5.26 reads MCP servers only from its global config, which Rustic never edits; revisit if agy adds a workspace/launch-time MCP option
 
 ## Needs real-hardware verification
 

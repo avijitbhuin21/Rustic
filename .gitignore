@@ -81,3 +81,6 @@ plan.md
 /Pasted *.png
 /pasted-image*.png
 /sample.html
+
+# medon sidecar fetched by scripts/fetch-medon.mjs
+src-tauri/binaries/
