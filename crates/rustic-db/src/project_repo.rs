@@ -23,6 +23,15 @@ impl Database {
         Ok(())
     }
 
+    /// Set a project's display name (kept equal to its folder name).
+    pub fn update_project_name(&self, id: &str, name: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE projects SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(())
+    }
+
     /// Best-effort prefix rewrite of file-history index paths after a project
     /// root moved (cloud sync import). Separators are normalized to `/` for
     /// the comparison so Windows- and Unix-recorded paths both match.

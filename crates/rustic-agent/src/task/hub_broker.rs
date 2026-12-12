@@ -117,6 +117,26 @@ pub trait HubAgents: Send + Sync {
         git_init: bool,
     ) -> Result<HubProject, String>;
 
+    /// Register an existing folder (absolute path) as a project.
+    fn add_project(&self, path: &str) -> Result<HubProject, String> {
+        let _ = path;
+        Err("adding projects is not available here".into())
+    }
+
+    /// Remove a project (exact id or name) from the workspace. It is archived:
+    /// the folder and its chat history stay, re-adding it restores them.
+    fn remove_project(&self, project: &str) -> Result<HubProject, String> {
+        let _ = project;
+        Err("removing projects is not available here".into())
+    }
+
+    /// Rename a project's folder on disk (exact id or name) to `new_name`,
+    /// keeping its id, chats and settings. Refused while tasks run there.
+    fn rename_project(&self, project: &str, new_name: &str) -> Result<HubProject, String> {
+        let _ = (project, new_name);
+        Err("renaming projects is not available here".into())
+    }
+
     /// Create a task in a project, tagged with `hub_task_id` as its origin,
     /// and send `prompt` as its first message.
     fn spawn_task(&self, hub_task_id: &str, req: &SpawnTaskRequest) -> Result<HubTask, String>;

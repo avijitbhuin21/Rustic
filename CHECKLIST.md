@@ -8,7 +8,7 @@ Open work only. Completed items are removed (git history keeps the record). Mark
 
 ## Automedon browser integration (design: `docs/automedon-integration.md`)
 
-- [ ] Publish Automedon v0.2.1 (first release with `medon attach --launch` + the Intel Mac asset) and add the `AUTOMEDON_TOKEN` secret to the Rustic repo (the Automedon repo is private); then a release build ships the sidecar
+- [ ] Swap the `AUTOMEDON_TOKEN` Actions secret (set 12 Dec 2026 to the gh CLI's OAuth token as a stopgap: `repo`+`workflow` on all repos; breaks if that gh login is revoked) for a fine-grained token limited to `avijitbhuin21/automedon`, Contents: Read. First release run proves the fetch step in CI
 - [ ] Browser in the built desktop app, by hand: Settings → Browser tab, two chats with their own tabs (sidecar placement + startup detection + visible window already verified on a debug bundle)
 - [ ] Antigravity sessions get no browser: agy 1.5.26 reads MCP servers only from its global config, which Rustic never edits; revisit if agy adds a workspace/launch-time MCP option
 

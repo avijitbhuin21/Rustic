@@ -209,35 +209,7 @@ fn prune_missing_projects(
 }
 
 fn remove_project(ctx: &ServerContext, project_id: &str) -> Result<(), ApiError> {
-    if rustic_app::hub::is_hub_project(project_id) {
-        return Err("The Rustic-Agent hub cannot be removed.".to_string().into());
-    }
-    let project_path = {
-        let ws = ctx.state().workspace.lock_safe();
-        ws.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.root_path.to_string_lossy().to_string())
-    };
-    {
-        let mut ws = ctx.state().workspace.lock_safe();
-        ws.remove_project(project_id);
-    }
-    {
-        let db = ctx.state().db.lock_safe();
-        db.set_project_archived(project_id, true)
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(path) = project_path {
-        let mut watcher = ctx.state().file_watcher.lock_safe();
-        watcher.unwatch_project(&path);
-        drop(watcher);
-        // Free its parse trees and symbol index. A task still running there
-        // holds its own handle, and a later task rebuilds the index.
-        ctx.state()
-            .workspace_services
-            .drop_project(std::path::Path::new(&path));
-    }
+    rustic_app::hub::unregister_project(ctx.state(), project_id)?;
     Ok(())
 }
 

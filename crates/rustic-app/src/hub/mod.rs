@@ -165,6 +165,36 @@ pub fn register_project_folder(
     Ok(project)
 }
 
+/// Remove a project from the workspace as an ARCHIVE (never a delete, which
+/// would cascade away its chats): drop it from memory, flag the DB row, stop
+/// its watcher and free its index. Returns the removed project, if it was
+/// in the workspace. Shared by both hosts' `remove_project` and the hub.
+pub fn unregister_project(state: &AppState, project_id: &str) -> Result<Option<Project>, String> {
+    if is_hub_project(project_id) {
+        return Err("The Rustic-Agent hub cannot be removed.".into());
+    }
+    let removed = {
+        let mut ws = state.workspace.lock_safe();
+        let found = ws.projects.iter().find(|p| p.id == project_id).cloned();
+        ws.remove_project(project_id);
+        found
+    };
+    state
+        .db
+        .lock_safe()
+        .set_project_archived(project_id, true)
+        .map_err(|e| e.to_string())?;
+    if let Some(p) = &removed {
+        state
+            .file_watcher
+            .lock_safe()
+            .unwatch_project(&p.root_path.to_string_lossy());
+        // A task still running there holds its own handle; a later task rebuilds the index.
+        state.workspace_services.drop_project(&p.root_path);
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

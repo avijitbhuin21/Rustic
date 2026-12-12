@@ -948,6 +948,78 @@ fn parse_level(s: &str) -> Option<PermissionLevel> {
 }
 
 impl<H: HubHost> SharedHubAgents<H> {
+    /// Resolve a project by id or exact (case-insensitive) name only, for
+    /// actions where a substring guess would be dangerous.
+    fn resolve_project_exact(&self, key: &str) -> Result<Project, String> {
+        let k = key.trim().to_lowercase();
+        let ws = self.host.state().workspace.lock_safe();
+        let matches: Vec<&Project> = ws
+            .projects
+            .iter()
+            .filter(|p| !is_hub_project(&p.id))
+            .filter(|p| p.id == key.trim() || p.name.to_lowercase() == k)
+            .collect();
+        match matches.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!(
+                "no project has the id or exact name \"{}\". Call `list_projects`.",
+                key
+            )),
+            _ => Err(format!(
+                "several projects are named \"{}\"; pass the project id.",
+                key
+            )),
+        }
+    }
+
+    /// Error listing the tasks still running in `project`, if any.
+    fn refuse_if_busy(&self, project: &Project) -> Result<(), String> {
+        let mut busy: Vec<String> = self
+            .host
+            .state()
+            .agent
+            .lock_safe()
+            .tasks
+            .values()
+            .filter(|t| {
+                t.info.project_id == project.id
+                    && hub_status_is_active(peer_status_str(&t.info.status))
+            })
+            .map(|t| format!("{} \"{}\"", t.info.id, t.info.title))
+            .collect();
+        let clis: Vec<(String, CliChild)> = cli_children()
+            .lock_safe()
+            .iter()
+            .filter(|(_, c)| c.project_id == project.id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, c) in &clis {
+            let t = self.cli_hub_task(id, c);
+            if hub_status_is_active(&t.status) {
+                busy.push(format!("{} \"{}\" [{}]", t.task_id, t.title, t.agent));
+            }
+        }
+        if busy.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "tasks are still running in \"{}\": {}. Wait for them to finish or stop them first.",
+                project.name,
+                busy.join(", ")
+            ))
+        }
+    }
+
+    /// Put `project_id` back at `index` in the in-memory workspace order.
+    fn move_project_to(&self, project_id: &str, index: usize) {
+        let mut ws = self.host.state().workspace.lock_safe();
+        if let Some(pos) = ws.projects.iter().position(|p| p.id == project_id) {
+            let p = ws.projects.remove(pos);
+            let at = index.min(ws.projects.len());
+            ws.projects.insert(at, p);
+        }
+    }
+
     /// Resolve a project by id, exact name, or unique name substring (never the hub).
     fn resolve_project(&self, key: &str) -> Result<Project, String> {
         let projects: Vec<Project> = self
@@ -1498,6 +1570,20 @@ impl<H: HubHost> SharedHubAgents<H> {
     }
 }
 
+/// Roster entry for a project without the git / activity lookups.
+fn basic_hub_project(p: &Project) -> HubProject {
+    HubProject {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        root_path: p.root_path.to_string_lossy().to_string(),
+        git_branch: None,
+        git_dirty: None,
+        last_activity: None,
+        active_tasks: 0,
+        memory_excerpt: None,
+    }
+}
+
 impl<H: HubHost> HubAgents for SharedHubAgents<H> {
     fn write_target(
         &self,
@@ -1666,16 +1752,141 @@ impl<H: HubHost> HubAgents for SharedHubAgents<H> {
             "hub-projects-changed",
             serde_json::json!({ "project_id": project.id }),
         );
-        Ok(HubProject {
-            id: project.id,
-            name: project.name,
-            root_path: project.root_path.to_string_lossy().to_string(),
-            git_branch: None,
-            git_dirty: None,
-            last_activity: None,
-            active_tasks: 0,
-            memory_excerpt: None,
-        })
+        Ok(basic_hub_project(&project))
+    }
+
+    fn add_project(&self, path: &str) -> Result<HubProject, String> {
+        let path: PathBuf = Path::new(path.trim()).components().collect();
+        if !path.is_dir() {
+            return Err(format!("{} is not an existing folder.", path.display()));
+        }
+        crate::path_scope::validate_writable_path(&path)
+            .map_err(|e| format!("cannot add a project at this location: {e}"))?;
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let known = self
+            .host
+            .state()
+            .workspace
+            .lock_safe()
+            .projects
+            .iter()
+            .find(|p| {
+                p.root_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| p.root_path.clone())
+                    == canon
+            })
+            .cloned();
+        if let Some(p) = known {
+            if is_hub_project(&p.id) {
+                return Err("that folder is the all-projects agent's own folder.".into());
+            }
+            return Err(format!(
+                "{} is already in the workspace as \"{}\" (id {}).",
+                path.display(),
+                p.name,
+                p.id
+            ));
+        }
+        let project = self.host.register_project(&path)?;
+        self.host.emit(
+            "hub-projects-changed",
+            serde_json::json!({ "project_id": project.id }),
+        );
+        Ok(basic_hub_project(&project))
+    }
+
+    fn remove_project(&self, project: &str) -> Result<HubProject, String> {
+        let p = self.resolve_project_exact(project)?;
+        self.refuse_if_busy(&p)?;
+        super::unregister_project(self.host.state(), &p.id)?;
+        self.host.emit(
+            "hub-projects-changed",
+            serde_json::json!({ "project_id": p.id }),
+        );
+        Ok(basic_hub_project(&p))
+    }
+
+    fn rename_project(&self, project: &str, new_name: &str) -> Result<HubProject, String> {
+        let p = self.resolve_project_exact(project)?;
+        self.refuse_if_busy(&p)?;
+        let old = p.root_path.clone();
+        let parent = old
+            .parent()
+            .ok_or_else(|| format!("{} has no parent folder.", old.display()))?;
+        let new = parent.join(new_name);
+        let old_name = old
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if old_name == new_name {
+            return Err(format!("the folder is already named \"{}\".", new_name));
+        }
+        // On a case-insensitive volume a case-only rename "exists" already.
+        let case_only = old_name.to_lowercase() == new_name.to_lowercase();
+        if new.exists() && !case_only {
+            return Err(format!("{} already exists.", new.display()));
+        }
+        let state = self.host.state();
+        let index = state
+            .workspace
+            .lock_safe()
+            .projects
+            .iter()
+            .position(|x| x.id == p.id)
+            .unwrap_or(usize::MAX);
+        let old_canon = old.canonicalize().unwrap_or_else(|_| old.clone());
+
+        // Take the project out of the workspace without archiving it, and
+        // release the watcher (Windows refuses to rename a watched folder).
+        state.workspace.lock_safe().remove_project(&p.id);
+        state
+            .file_watcher
+            .lock_safe()
+            .unwatch_project(&old.to_string_lossy());
+        state.workspace_services.drop_project(&old);
+
+        if let Err(e) = std::fs::rename(&old, &new) {
+            let restored = self.host.register_project(&old);
+            self.move_project_to(&p.id, index);
+            if let Err(re) = restored {
+                tracing::warn!(%re, path = %old.display(), "could not re-register project after a failed rename");
+            }
+            return Err(format!(
+                "could not rename {} to {}: {}",
+                old.display(),
+                new.display(),
+                e
+            ));
+        }
+
+        let old_str = old.to_string_lossy().to_string();
+        let new_str = new.to_string_lossy().to_string();
+        {
+            let db = state.db.lock_safe();
+            db.update_project_root(&p.id, &new_str)
+                .map_err(|e| e.to_string())?;
+            let _ = db.update_project_name(&p.id, new_name);
+            let _ = db.rewrite_file_history_prefix(&old_str, &new_str);
+            let old_canon_str = old_canon.to_string_lossy().to_string();
+            if old_canon_str != old_str {
+                let new_canon = new.canonicalize().unwrap_or_else(|_| new.clone());
+                let _ =
+                    db.rewrite_file_history_prefix(&old_canon_str, &new_canon.to_string_lossy());
+            }
+        }
+        {
+            let mut registry = state.file_history_registry.lock_safe();
+            registry.remove(&old_str);
+            registry.remove(&old_canon.to_string_lossy().to_string());
+        }
+        let renamed = self.host.register_project(&new)?;
+        self.move_project_to(&renamed.id, index);
+        self.host.emit(
+            "hub-projects-changed",
+            serde_json::json!({ "project_id": renamed.id }),
+        );
+        Ok(basic_hub_project(&renamed))
     }
 
     fn spawn_task(&self, hub_task_id: &str, req: &SpawnTaskRequest) -> Result<HubTask, String> {
@@ -1902,6 +2113,11 @@ mod tests {
         delivered: Mutex<Vec<(String, String)>>,
     }
 
+    struct NoEmit;
+    impl crate::context::EventEmitter for NoEmit {
+        fn emit_json(&self, _: &str, _: serde_json::Value) {}
+    }
+
     impl HubHost for TestHost {
         fn state(&self) -> &AppState {
             &self.state
@@ -1914,7 +2130,7 @@ mod tests {
             Ok(())
         }
         fn register_project(&self, path: &Path) -> Result<Project, String> {
-            Ok(Project::new(path.to_path_buf()))
+            super::super::register_project_folder(&self.state, path, Arc::new(NoEmit))
         }
         fn file_history(&self, root: &Path) -> Result<Arc<rustic_agent::FileHistory>, String> {
             static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<rustic_agent::FileHistory>>>> =
@@ -2481,6 +2697,107 @@ mod tests {
         assert_eq!(resumes.len(), 1);
         assert_eq!(resumes[0].0, "hub-i");
         assert!(resumes[0].1.contains("All green."));
+    }
+
+    #[test]
+    fn rename_moves_the_folder_and_keeps_id_and_order() {
+        let (host, project) = host_with_disk_project();
+        let other = Project::new(std::env::temp_dir().join("hub-rename-other"));
+        host.state
+            .workspace
+            .lock_safe()
+            .projects
+            .push(other.clone());
+        let hub = SharedHubAgents::new(host.clone());
+        let new_name = format!("renamed-{}", uuid::Uuid::new_v4());
+        let p = hub
+            .rename_project(&project.name, &new_name)
+            .expect("rename");
+        let new_root = project.root_path.parent().unwrap().join(&new_name);
+        assert_eq!(p.id, project.id);
+        assert_eq!(p.name, new_name);
+        assert!(new_root.join("a.txt").is_file() && !project.root_path.exists());
+        let ws = host.state.workspace.lock_safe();
+        assert_eq!(ws.projects[0].id, project.id, "order kept");
+        assert_eq!(ws.projects[0].root_path, new_root);
+        assert_eq!(ws.projects.len(), 2);
+        drop(ws);
+        let row = host
+            .state
+            .db
+            .lock_safe()
+            .get_project(&project.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.root_path, new_root.to_string_lossy());
+        assert_eq!(row.name, new_name);
+        let _ = std::fs::remove_dir_all(new_root);
+    }
+
+    #[test]
+    fn rename_refuses_taken_names_busy_projects_and_fuzzy_matches() {
+        let (host, project) = host_with_disk_project();
+        let hub = SharedHubAgents::new(host.clone());
+        let sibling = project
+            .root_path
+            .parent()
+            .unwrap()
+            .join(format!("taken-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&sibling).unwrap();
+        let taken = sibling.file_name().unwrap().to_string_lossy().to_string();
+        assert!(hub
+            .rename_project(&project.id, &taken)
+            .unwrap_err()
+            .contains("already exists"));
+        assert!(
+            project.root_path.is_dir(),
+            "failed rename leaves the folder"
+        );
+        assert_eq!(host.state.workspace.lock_safe().projects.len(), 1);
+
+        let partial = &project.name[..project.name.len() - 3];
+        assert!(hub
+            .rename_project(partial, "x")
+            .unwrap_err()
+            .contains("exact name"));
+
+        let child = hub.spawn_task("hub-busy", &req(&project.id)).unwrap();
+        set_status(&host, &child.task_id, TaskStatus::Running, None);
+        let err = hub.rename_project(&project.id, "x").unwrap_err();
+        assert!(err.contains("still running"), "{err}");
+        assert!(hub
+            .remove_project(&project.id)
+            .unwrap_err()
+            .contains("still running"));
+        let _ = std::fs::remove_dir_all(sibling);
+        let _ = std::fs::remove_dir_all(&project.root_path);
+    }
+
+    #[test]
+    fn remove_archives_and_add_restores_the_same_project() {
+        let (host, project) = host_with_disk_project();
+        let hub = SharedHubAgents::new(host.clone());
+        hub.remove_project(&project.name).expect("remove");
+        assert!(host.state.workspace.lock_safe().projects.is_empty());
+        assert!(project.root_path.is_dir(), "folder untouched");
+        assert!(host
+            .state
+            .db
+            .lock_safe()
+            .list_projects()
+            .unwrap()
+            .is_empty());
+
+        let back = hub
+            .add_project(&project.root_path.to_string_lossy())
+            .expect("add");
+        assert_eq!(back.id, project.id, "history kept via the same id");
+        let again = hub
+            .add_project(&format!("{}/", project.root_path.display()))
+            .unwrap_err();
+        assert!(again.contains("already in the workspace"), "{again}");
+        assert!(hub.add_project("/definitely/not/here").is_err());
+        let _ = std::fs::remove_dir_all(&project.root_path);
     }
 
     #[test]

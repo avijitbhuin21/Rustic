@@ -116,9 +116,10 @@ pub enum PermissionOp {
         arguments: String,
     },
     /// The all-projects agent wants to start a task in a project or create a
-    /// project. Prompted in Ask/Auto-edit, skipped in FullAuto.
+    /// project. Prompted in Ask/Auto-edit, skipped in FullAuto, except
+    /// remove/rename which always prompt.
     HubAction {
-        /// "spawn_task" | "create_project"
+        /// "spawn_task" | "create_project" | "remove_project" | "rename_project"
         action: String,
         /// One-line summary for the card title.
         summary: String,

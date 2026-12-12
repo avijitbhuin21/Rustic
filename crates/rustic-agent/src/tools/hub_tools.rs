@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 pub const HUB_TOOL_NAMES: &[&str] = &[
     "list_projects",
     "create_project",
+    "add_project",
+    "remove_project",
+    "rename_project",
     "spawn_task",
     "list_tasks",
     "check_task",
@@ -61,6 +64,52 @@ pub fn definitions() -> Vec<ToolDef> {
                     "git_init": { "type": "boolean", "description": "Run `git init` in the new folder (default true)." }
                 },
                 "required": ["name"]
+            }),
+        },
+        ToolDef {
+            name: "add_project".into(),
+            description: "Register an EXISTING folder as a project in Rustic (like the \
+                          sidebar's Add project). Use `create_project` for a new folder. A \
+                          folder that was removed before comes back with its chat history."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path of the folder." }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "remove_project".into(),
+            description: "Remove a project from Rustic's workspace. The folder on disk is NOT \
+                          touched and its chats are kept: `add_project` with the same path \
+                          restores it. Refused while a task is running there. The user is \
+                          always asked to approve."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Exact project id or name from `list_projects`." }
+                },
+                "required": ["project"]
+            }),
+        },
+        ToolDef {
+            name: "rename_project".into(),
+            description: "Rename a project's folder on disk (same parent folder) and update \
+                          Rustic to the new path; the project keeps its id, chats and settings. \
+                          Refused while a task is running there. Anything outside Rustic that \
+                          points at the old path (scripts, other repos, open terminals) is not \
+                          updated. The user is always asked to approve."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Exact project id or name from `list_projects`." },
+                    "new_name": { "type": "string", "description": "New folder name, no slashes." }
+                },
+                "required": ["project", "new_name"]
             }),
         },
         ToolDef {
@@ -192,6 +241,11 @@ fn arg<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Whether `name` is a single folder name (no separators, not `.` / `..`).
+fn is_plain_folder_name(name: &str) -> bool {
+    !name.contains(['/', '\\']) && name != "." && name != ".."
+}
+
 pub async fn execute(name: &str, params: Value, context: &ToolContext) -> Result<ToolOutput> {
     let Some(hub) = context.hub_agents.clone() else {
         return Ok(err(format!(
@@ -222,7 +276,7 @@ pub async fn execute(name: &str, params: Value, context: &ToolContext) -> Result
             let Some(pname) = arg(&params, "name") else {
                 return Ok(err("`name` is required."));
             };
-            if pname.contains(['/', '\\']) || pname == "." || pname == ".." {
+            if !is_plain_folder_name(pname) {
                 return Ok(err("`name` must be a plain folder name."));
             }
             let parent = arg(&params, "parent");
@@ -246,6 +300,86 @@ pub async fn execute(name: &str, params: Value, context: &ToolContext) -> Result
             match hub.create_project(pname, parent, git_init) {
                 Ok(p) => ok(format!(
                     "Created project \"{}\" (id {}) at {}.",
+                    p.name, p.id, p.root_path
+                )),
+                Err(e) => err(e),
+            }
+        }
+        "add_project" => {
+            let Some(path) = arg(&params, "path") else {
+                return Ok(err("`path` is required."));
+            };
+            if !std::path::Path::new(path).is_absolute() {
+                return Ok(err("`path` must be absolute."));
+            }
+            if context.permissions() == PermissionLevel::Chat {
+                return Ok(err(
+                    "`add_project` is not allowed in Chat mode. Tell the user which folder to add.",
+                ));
+            }
+            match hub.add_project(path) {
+                Ok(p) => ok(format!(
+                    "Project \"{}\" (id {}) is in the workspace at {}.",
+                    p.name, p.id, p.root_path
+                )),
+                Err(e) => err(e),
+            }
+        }
+        "remove_project" => {
+            let Some(project) = arg(&params, "project") else {
+                return Ok(err("`project` is required."));
+            };
+            let detail = format!(
+                "Project: {}\n\nThe folder stays on disk and its chats are kept; adding the \
+                 folder again restores it.",
+                project
+            );
+            if let Some(denied) = gate_always(
+                context,
+                "remove_project",
+                &format!("Remove project {} from the workspace", project),
+                &detail,
+            )
+            .await
+            {
+                return Ok(denied);
+            }
+            match hub.remove_project(project) {
+                Ok(p) => ok(format!(
+                    "Removed project \"{}\" (id {}) from the workspace. Its folder {} is \
+                     untouched; `add_project` with that path restores it.",
+                    p.name, p.id, p.root_path
+                )),
+                Err(e) => err(e),
+            }
+        }
+        "rename_project" => {
+            let (Some(project), Some(new_name)) =
+                (arg(&params, "project"), arg(&params, "new_name"))
+            else {
+                return Ok(err("`project` and `new_name` are required."));
+            };
+            if !is_plain_folder_name(new_name) {
+                return Ok(err("`new_name` must be a plain folder name."));
+            }
+            let detail = format!(
+                "Project: {}\nNew folder name: {}\n\nThe folder is renamed on disk. Anything \
+                 outside Rustic that uses the old path is not updated.",
+                project, new_name
+            );
+            if let Some(denied) = gate_always(
+                context,
+                "rename_project",
+                &format!("Rename project {} to {}", project, new_name),
+                &detail,
+            )
+            .await
+            {
+                return Ok(denied);
+            }
+            match hub.rename_project(project, new_name) {
+                Ok(p) => ok(format!(
+                    "Renamed the project to \"{}\" (id {}); it now lives at {}.",
                     p.name, p.id, p.root_path
                 )),
                 Err(e) => err(e),
@@ -452,14 +586,26 @@ async fn gate(
     summary: &str,
     detail: &str,
 ) -> Option<ToolOutput> {
+    if context.permissions() == PermissionLevel::FullAuto {
+        return None;
+    }
+    gate_always(context, action, summary, detail).await
+}
+
+/// Approval gate that prompts in every mode except Chat, where it refuses.
+async fn gate_always(
+    context: &ToolContext,
+    action: &str,
+    summary: &str,
+    detail: &str,
+) -> Option<ToolOutput> {
     match context.permissions() {
-        PermissionLevel::FullAuto => None,
         PermissionLevel::Chat => Some(err(format!(
-            "`{}` is not allowed in Chat mode. Tell the user what you want to start so they can \
+            "`{}` is not allowed in Chat mode. Tell the user what you want to do so they can \
              switch modes.",
             action
         ))),
-        PermissionLevel::ManualEdit | PermissionLevel::AutoEdit => {
+        PermissionLevel::FullAuto | PermissionLevel::ManualEdit | PermissionLevel::AutoEdit => {
             let approved = context
                 .permission_broker
                 .request(
@@ -556,6 +702,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         spawned: Mutex<Vec<(String, String)>>,
+        project_ops: Mutex<Vec<String>>,
     }
 
     fn task(id: &str) -> HubTask {
@@ -588,6 +735,24 @@ mod tests {
         }
         fn create_project(&self, _: &str, _: Option<&str>, _: bool) -> Result<HubProject, String> {
             Err("nope".into())
+        }
+        fn add_project(&self, path: &str) -> Result<HubProject, String> {
+            self.project_ops.lock().unwrap().push(format!("add {path}"));
+            Ok(self.list_projects().remove(0))
+        }
+        fn remove_project(&self, project: &str) -> Result<HubProject, String> {
+            self.project_ops
+                .lock()
+                .unwrap()
+                .push(format!("remove {project}"));
+            Ok(self.list_projects().remove(0))
+        }
+        fn rename_project(&self, project: &str, to: &str) -> Result<HubProject, String> {
+            self.project_ops
+                .lock()
+                .unwrap()
+                .push(format!("rename {project} {to}"));
+            Ok(self.list_projects().remove(0))
         }
         fn spawn_task(&self, hub: &str, req: &SpawnTaskRequest) -> Result<HubTask, String> {
             self.spawned
@@ -760,5 +925,73 @@ mod tests {
         .await
         .unwrap();
         assert!(out.is_error);
+    }
+
+    #[tokio::test]
+    async fn add_project_needs_no_prompt_and_an_absolute_path() {
+        let fake = Arc::new(Fake::default());
+        let c = ctx(Some(fake.clone()));
+        let rel = execute("add_project", json!({ "path": "rel/dir" }), &c)
+            .await
+            .unwrap();
+        assert!(rel.is_error);
+        let abs = std::env::temp_dir().to_string_lossy().to_string();
+        let out = execute("add_project", json!({ "path": abs }), &c)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            *fake.project_ops.lock().unwrap(),
+            vec![format!("add {abs}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn project_changes_are_refused_in_chat_mode() {
+        let fake = Arc::new(Fake::default());
+        let c = ctx(Some(fake.clone()));
+        c.shared_permissions.set_level(PermissionLevel::Chat);
+        let abs = std::env::temp_dir().to_string_lossy().to_string();
+        for (tool, args) in [
+            ("add_project", json!({ "path": abs })),
+            ("remove_project", json!({ "project": "Proj" })),
+            (
+                "rename_project",
+                json!({ "project": "Proj", "new_name": "New" }),
+            ),
+        ] {
+            let out = execute(tool, args, &c).await.unwrap();
+            assert!(out.is_error, "{tool}: {}", out.content);
+        }
+        assert!(fake.project_ops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_paths_before_asking() {
+        let fake = Arc::new(Fake::default());
+        for bad in ["a/b", "..", "x\\y"] {
+            let out = execute(
+                "rename_project",
+                json!({ "project": "Proj", "new_name": bad }),
+                &ctx(Some(fake.clone())),
+            )
+            .await
+            .unwrap();
+            assert!(out.is_error && out.content.contains("plain folder name"));
+        }
+        assert!(fake.project_ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_and_rename_are_never_session_approved() {
+        use crate::task::permission_broker::signature_for_op;
+        let op = |a: &str| crate::task::PermissionOp::HubAction {
+            action: a.into(),
+            summary: String::new(),
+            detail: String::new(),
+        };
+        assert!(signature_for_op(&op("remove_project")).is_none());
+        assert!(signature_for_op(&op("rename_project")).is_none());
+        assert!(signature_for_op(&op("spawn_task")).is_some());
     }
 }

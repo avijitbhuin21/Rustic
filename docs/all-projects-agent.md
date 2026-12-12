@@ -46,6 +46,10 @@ Registered only when the task's project is the hub. They go in `SUBAGENT_DENYLIS
 
 - `list_projects`: the roster, filterable by name.
 - `create_project {name, path?, git_init?}`: folder under `projects/` by default, registered like the Add-project flow.
+- `add_project {path}`: registers an existing absolute folder (no prompt; refused in Chat mode). An archived folder comes back with its id and chats.
+- `remove_project {project}`: archive via the shared `rustic_app::hub::unregister_project` (same path as the sidebar's Remove on both hosts); folder untouched.
+- `rename_project {project, new_name}`: renames the folder on disk in place, keeps the id, re-points the DB root + name, rewrites file-history index paths, drops the old file-history handle, keeps the workspace order. Rolls back the registration if `fs::rename` fails.
+- remove/rename take an exact id or name (no substring match), are refused while a Rustic task or hub-spawned CLI child runs in the project, ALWAYS prompt (even in FullAuto) and are never covered by "allow for session" (user decision Dec 2026). Not detected: CLI sessions/terminals the user started there, open editor tabs on the old path.
 - `spawn_task {project, prompt, agent: rustic|claude|codex|agy, model?, title?}`: creates a normal task (or CLI session) in that project with `origin_task_id` set, and sends the prompt as its first message.
 - `list_tasks {project?, status?}`: tasks in a project or the hub's own children.
 - `check_task {task_id, tail?}`: status, last tool calls, last assistant messages, written paths (same shape as `check_other_active_agents`, reusing `peer_info_from_history`).

@@ -28,6 +28,9 @@ pub const ALWAYS_ON: &[&str] = &[
     // Hub-only (stripped for every other task), so always-on costs nothing elsewhere.
     "list_projects",
     "create_project",
+    "add_project",
+    "remove_project",
+    "rename_project",
     "spawn_task",
     "list_tasks",
     "check_task",

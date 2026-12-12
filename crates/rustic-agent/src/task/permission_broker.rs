@@ -60,7 +60,7 @@ struct PendingRequest {
 /// * `SensitiveFile` returns `None` — these are gated by an explicit
 ///   security tier and must be re-confirmed each call regardless of the
 ///   user's earlier choices.
-fn signature_for_op(op: &PermissionOp) -> Option<String> {
+pub(crate) fn signature_for_op(op: &PermissionOp) -> Option<String> {
     match op {
         PermissionOp::WriteFile(_) => Some("write_file".to_string()),
         PermissionOp::CreateFile(_) => Some("create_file".to_string()),
@@ -87,6 +87,12 @@ fn signature_for_op(op: &PermissionOp) -> Option<String> {
         // Per tool: approving one tool for the session says nothing about
         // the others the same server offers.
         PermissionOp::McpTool { tool, .. } => Some(format!("mcp:{tool}")),
+        // Removing or renaming one project says nothing about the next one.
+        PermissionOp::HubAction { action, .. }
+            if action == "remove_project" || action == "rename_project" =>
+        {
+            None
+        }
         PermissionOp::HubAction { action, .. } => Some(format!("hub:{action}")),
     }
 }

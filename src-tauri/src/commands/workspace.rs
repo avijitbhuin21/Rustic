@@ -219,49 +219,8 @@ struct WorkspaceIndexStatusEvent {
 
 #[tauri::command]
 pub async fn remove_project(state: State<'_, AppState>, project_id: String) -> Result<(), String> {
-    if rustic_app::hub::is_hub_project(&project_id) {
-        return Err("The Rustic-Agent hub cannot be removed.".into());
-    }
-    // Find the project path before removing so we can stop its watcher
-    let project_path = {
-        let workspace = state.workspace.lock().map_err(|e| e.to_string())?;
-        workspace
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.root_path.to_string_lossy().to_string())
-    };
-
-    {
-        let mut workspace = state.workspace.lock().map_err(|e| e.to_string())?;
-        workspace.remove_project(&project_id);
-    }
-
-    // Persist the removal as an ARCHIVE, not a delete. `delete_project` would
-    // cascade-delete every task + message for this project (ON DELETE CASCADE),
-    // wiping the chat history — the exact bug we're fixing. Archiving hides the
-    // project from the workspace (and from `list_projects`, so it won't
-    // rehydrate on startup) while keeping its tasks intact, so re-adding the
-    // same folder restores the full history.
-    {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.set_project_archived(&project_id, true)
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Stop file system watcher for this project
-    if let Some(path) = project_path {
-        let mut watcher = state.file_watcher.lock().map_err(|e| e.to_string())?;
-        watcher.unwatch_project(&path);
-        drop(watcher);
-        // Free its parse trees and symbol index. A task still running there
-        // holds its own handle, and a later task rebuilds the index.
-        state
-            .workspace_services
-            .drop_project(std::path::Path::new(&path));
-    }
-
-    Ok(())
+    // Archive, not delete: see `rustic_app::hub::unregister_project`.
+    rustic_app::hub::unregister_project(&state, &project_id).map(|_| ())
 }
 
 /// Drop every workspace project whose folder no longer exists on disk (moved,
