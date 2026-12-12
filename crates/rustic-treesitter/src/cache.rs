@@ -15,7 +15,7 @@
 
 use dashmap::DashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
 use tree_sitter::Tree;
 
@@ -24,22 +24,39 @@ struct Entry {
     tree: Tree,
     /// Monotonic counter for LRU ordering. Higher = more recently used.
     last_used: u64,
+    /// Syntax nodes in `tree`; the cache's memory budget is counted in these.
+    nodes: usize,
 }
 
+/// Default node budget per cache. A node costs very roughly 100 bytes of
+/// heap, so this keeps one project's trees in the low tens of megabytes
+/// however large its files are.
+pub const DEFAULT_NODE_BUDGET: usize = 200_000;
+
 /// LRU cache of `(path, mtime) → Tree`. When `put` would push the cache past
-/// `capacity`, the least-recently-used entry is evicted first.
+/// `capacity` entries or `node_budget` syntax nodes, the least-recently-used
+/// entries are evicted first.
 pub struct TreeCache {
     capacity: usize,
+    node_budget: usize,
     inner: DashMap<PathBuf, Entry>,
     tick: AtomicU64,
+    nodes: AtomicUsize,
 }
 
 impl TreeCache {
     pub fn new(capacity: usize) -> Self {
+        Self::with_node_budget(capacity, DEFAULT_NODE_BUDGET)
+    }
+
+    /// Create a cache bounded by both an entry count and a total syntax-node count.
+    pub fn with_node_budget(capacity: usize, node_budget: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            node_budget: node_budget.max(1),
             inner: DashMap::new(),
             tick: AtomicU64::new(0),
+            nodes: AtomicUsize::new(0),
         }
     }
 
@@ -61,37 +78,45 @@ impl TreeCache {
     /// entry if doing so would exceed capacity. Replacing an existing key
     /// never triggers eviction.
     pub fn put(&self, path: PathBuf, mtime: SystemTime, tree: Tree) {
+        let nodes = tree.root_node().descendant_count();
+        // A tree that alone exceeds the budget would evict everything else
+        // and still not fit; the caller keeps its own copy, so skip it.
+        if nodes > self.node_budget {
+            self.invalidate(&path);
+            return;
+        }
         let now = self.next_tick();
-        let was_present = self.inner.contains_key(&path);
-        self.inner.insert(
+        self.nodes.fetch_add(nodes, Ordering::Relaxed);
+        let replaced = self.inner.insert(
             path,
             Entry {
                 mtime,
                 tree,
                 last_used: now,
+                nodes,
             },
         );
-        if !was_present {
-            // Find-and-evict the LRU entry while we're over capacity.
-            // Two-or-more puts racing each other can each see "size <=
-            // cap" before any of them evicts, so a single eviction per
-            // put isn't enough — keep evicting until we're back below.
-            // Bounded by a soft cap so a pathological race can't spin
-            // forever; in practice this loop runs once or twice.
-            let mut safety = 16;
-            while self.inner.len() > self.capacity && safety > 0 {
-                safety -= 1;
-                let victim = self
-                    .inner
-                    .iter()
-                    .min_by_key(|kv| kv.value().last_used)
-                    .map(|kv| kv.key().clone());
-                match victim {
-                    Some(v) => {
-                        self.inner.remove(&v);
-                    }
-                    None => break,
-                }
+        if let Some(old) = replaced {
+            self.nodes.fetch_sub(old.nodes, Ordering::Relaxed);
+        }
+        // Evict LRU entries while over either limit. Racing puts can each
+        // see the cache within limits before any of them evicts, so keep
+        // going until it is back below; the soft cap stops a pathological
+        // race from spinning forever.
+        let mut safety = 256;
+        while safety > 0
+            && (self.inner.len() > self.capacity
+                || self.nodes.load(Ordering::Relaxed) > self.node_budget)
+        {
+            safety -= 1;
+            let victim = self
+                .inner
+                .iter()
+                .min_by_key(|kv| kv.value().last_used)
+                .map(|kv| kv.key().clone());
+            match victim {
+                Some(v) => self.invalidate(&v),
+                None => break,
             }
         }
     }
@@ -99,7 +124,14 @@ impl TreeCache {
     /// Drop the cached entry for `path`. Called by the host's file-watcher
     /// path on external changes (P1.2) and by edit tools after a write.
     pub fn invalidate(&self, path: &Path) {
-        self.inner.remove(path);
+        if let Some((_, old)) = self.inner.remove(path) {
+            self.nodes.fetch_sub(old.nodes, Ordering::Relaxed);
+        }
+    }
+
+    /// Total syntax nodes held across all cached trees.
+    pub fn cached_nodes(&self) -> usize {
+        self.nodes.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> usize {
@@ -192,6 +224,36 @@ mod tests {
         cache.put(PathBuf::from("/a.rs"), mtime, t);
         assert_eq!(cache.len(), 2);
         assert!(cache.get(Path::new("/b.rs"), mtime).is_some());
+    }
+
+    #[test]
+    fn node_budget_evicts_lru_and_tracks_total() {
+        let t = fake_tree(b"fn x() { let a = 1; let b = 2; }");
+        let n = t.root_node().descendant_count();
+        let cache = TreeCache::with_node_budget(100, n * 2);
+        let mtime = SystemTime::UNIX_EPOCH;
+        cache.put(PathBuf::from("/a.rs"), mtime, t.clone());
+        cache.put(PathBuf::from("/b.rs"), mtime, t.clone());
+        assert_eq!(cache.cached_nodes(), n * 2);
+        cache.put(PathBuf::from("/c.rs"), mtime, t.clone());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.cached_nodes(), n * 2);
+        assert!(cache.get(Path::new("/a.rs"), mtime).is_none());
+        // Replacing and invalidating keep the running total exact.
+        cache.put(PathBuf::from("/c.rs"), mtime, t);
+        assert_eq!(cache.cached_nodes(), n * 2);
+        cache.invalidate(Path::new("/b.rs"));
+        assert_eq!(cache.cached_nodes(), n);
+    }
+
+    #[test]
+    fn tree_larger_than_budget_is_not_cached() {
+        let t = fake_tree(b"fn x() { let a = 1; let b = 2; }");
+        let n = t.root_node().descendant_count();
+        let cache = TreeCache::with_node_budget(100, n - 1);
+        cache.put(PathBuf::from("/a.rs"), SystemTime::UNIX_EPOCH, t);
+        assert!(cache.is_empty());
+        assert_eq!(cache.cached_nodes(), 0);
     }
 
     // M1 — concurrent get/put across distinct paths shouldn't contend

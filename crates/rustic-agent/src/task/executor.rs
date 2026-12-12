@@ -2931,6 +2931,17 @@ impl TaskExecutor {
                     category: category.clone(),
                     fallback_model: fallback,
                 });
+                // A refused sub-agent has no user to pick another model, and
+                // ending the turn here would report it as completed.
+                if context.subagent_self.is_some() {
+                    anyhow::bail!(
+                        "the provider refused this sub-agent's request (safety classifier, \
+                         category: {}) on model {}. Nothing after that point was done; any \
+                         files it had already written are still on disk.",
+                        category.as_deref().unwrap_or("unspecified"),
+                        model
+                    );
+                }
             }
 
             let was_truncated = matches!(response.stop_reason, StopReason::MaxTokens);

@@ -77,6 +77,44 @@ fn requested_word_limit(prompt: &str) -> Option<usize> {
     None
 }
 
+/// The synthetic assistant line placed between an inherited transcript and
+/// the child's assignment. It is never something the child wrote.
+const INHERIT_ACK: &str =
+    "Understood — I have the parent's context. Ready for my specific assignment.";
+
+/// Text of the child's last assistant message that has any, ignoring the synthetic acknowledgement.
+fn final_report_texts(messages: &[Message]) -> Vec<String> {
+    for m in messages.iter().rev() {
+        if !matches!(m.role, Role::Assistant) {
+            continue;
+        }
+        let texts: Vec<String> = m
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.trim()),
+                _ => None,
+            })
+            .filter(|t| !t.is_empty() && *t != INHERIT_ACK)
+            .map(str::to_string)
+            .collect();
+        if !texts.is_empty() {
+            return texts;
+        }
+    }
+    Vec::new()
+}
+
+/// Reads a boolean tool argument, accepting the strings "true" / "false" some models send.
+fn bool_param(value: Option<&serde_json::Value>) -> Option<bool> {
+    let value = value?;
+    value.as_bool().or_else(|| match value.as_str()?.trim() {
+        s if s.eq_ignore_ascii_case("true") => Some(true),
+        s if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    })
+}
+
 /// Cut `text` after `max_words` words (whitespace-delimited), keeping the
 /// original formatting of what remains. Returns None when under budget.
 fn truncate_words(text: &str, max_words: usize) -> Option<&str> {
@@ -1260,8 +1298,7 @@ async fn spawn_subagent_inner(
         .unwrap_or_default();
     // `inherit_context` defaults to true at the schema level; only honour an
     // explicit boolean override here. Captured into the spawned task below.
-    let parent_inherit_context: Option<bool> =
-        params.get("inherit_context").and_then(|v| v.as_bool());
+    let parent_inherit_context: Option<bool> = bool_param(params.get("inherit_context"));
     let parent_message_snapshot_arc = Arc::clone(&context.parent_message_snapshot);
 
     tracing::info!(
@@ -1816,9 +1853,7 @@ async fn spawn_subagent_inner(
                     messages.push(Message {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
-                            text: "Understood — I have the parent's context. Ready for my \
-                                   specific assignment."
-                                .to_string(),
+                            text: INHERIT_ACK.to_string(),
                         }],
                     });
                 }
@@ -1876,25 +1911,7 @@ async fn spawn_subagent_inner(
         // Emit completion immediately so the UI spinner stops; diff computation follows.
         let summary = match &result {
             Ok(_) => {
-                let mut texts: Vec<String> = Vec::new();
-                for m in messages.iter().rev() {
-                    if !matches!(m.role, Role::Assistant) {
-                        continue;
-                    }
-                    let mut msg_texts: Vec<String> = Vec::new();
-                    for b in m.content.iter() {
-                        if let ContentBlock::Text { text } = b {
-                            let t = text.trim();
-                            if !t.is_empty() {
-                                msg_texts.push(t.to_string());
-                            }
-                        }
-                    }
-                    if !msg_texts.is_empty() {
-                        texts = msg_texts;
-                        break;
-                    }
-                }
+                let texts = final_report_texts(&messages);
                 let raw = if texts.is_empty() {
                     "Sub-agent completed without producing any text response. \
                      The model may have ended its run with a bare tool call. \
@@ -2339,5 +2356,45 @@ mod budget_tests {
             fast.len()
         );
         assert!(full.len() > fast.len());
+    }
+}
+
+#[cfg(test)]
+mod final_report_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn msg(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    /// Tracker issue #41: a child that wrote nothing was reported with the synthetic acknowledgement.
+    #[test]
+    fn acknowledgement_is_never_the_report() {
+        let mut messages = vec![
+            msg(Role::User, "parent transcript"),
+            msg(Role::Assistant, INHERIT_ACK),
+            msg(Role::User, "your task"),
+            Message {
+                role: Role::Assistant,
+                content: Vec::new(),
+            },
+        ];
+        assert!(final_report_texts(&messages).is_empty());
+
+        messages.push(msg(Role::Assistant, "  Wrote two files.  "));
+        assert_eq!(final_report_texts(&messages), vec!["Wrote two files."]);
+    }
+
+    #[test]
+    fn boolean_arguments_accept_strings() {
+        assert_eq!(bool_param(Some(&json!(false))), Some(false));
+        assert_eq!(bool_param(Some(&json!("false"))), Some(false));
+        assert_eq!(bool_param(Some(&json!("True"))), Some(true));
+        assert_eq!(bool_param(Some(&json!("no"))), None);
+        assert_eq!(bool_param(None), None);
     }
 }

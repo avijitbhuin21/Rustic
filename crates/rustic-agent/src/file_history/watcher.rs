@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use notify::{EventHandler, EventKind, RecursiveMode};
-use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, RecommendedCache};
+use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer};
 
 use super::accumulator::DirtyPathAccumulator;
 use super::walk::HARD_DENY_DIRS;
@@ -61,6 +61,62 @@ impl notify::Watcher for ExternalWatcher {
     }
 }
 
+/// File-ID cache for the debouncer's rename pairing. Same as the stock
+/// `FileIdMap` except that it never records paths under [`HARD_DENY_DIRS`]:
+/// events there are dropped by `process_event` anyway, and on a real project
+/// those directories (`target`, `node_modules`) hold nine tenths of the
+/// entries, at roughly 300 bytes each.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[derive(Default)]
+struct FilteredFileIdCache {
+    paths: std::collections::HashMap<PathBuf, notify_debouncer_full::file_id::FileId>,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl notify_debouncer_full::FileIdCache for FilteredFileIdCache {
+    fn cached_file_id(
+        &self,
+        path: &Path,
+    ) -> Option<impl AsRef<notify_debouncer_full::file_id::FileId>> {
+        self.paths.get(path)
+    }
+
+    fn add_path(&mut self, path: &Path, recursive_mode: RecursiveMode) {
+        if path_is_in_hard_denied(path) {
+            return;
+        }
+        let max_depth = (recursive_mode != RecursiveMode::Recursive).then_some(1);
+        let walk = ignore::WalkBuilder::new(path)
+            .standard_filters(false)
+            .follow_links(true)
+            .max_depth(max_depth)
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !e
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| HARD_DENY_DIRS.contains(&n))
+            })
+            .build();
+        for entry in walk.flatten() {
+            let path = entry.into_path();
+            if let Ok(id) = notify_debouncer_full::file_id::get_file_id(&path) {
+                self.paths.insert(path, id);
+            }
+        }
+    }
+
+    fn remove_path(&mut self, path: &Path) {
+        self.paths.retain(|p, _| !p.starts_with(path));
+    }
+}
+
+// Linux reports rename cookies, so the debouncer needs no file-ID cache there.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type WatchCache = notify_debouncer_full::NoCache;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+type WatchCache = FilteredFileIdCache;
+
 struct FeedInner {
     input: Mutex<Box<dyn EventHandler>>,
     project_root: PathBuf,
@@ -68,7 +124,7 @@ struct FeedInner {
 
 /// Owning handle for one project's file-history event pipeline. Drop to stop.
 pub struct FileWatcher {
-    _debouncer: Debouncer<ExternalWatcher, RecommendedCache>,
+    _debouncer: Debouncer<ExternalWatcher, WatchCache>,
     _feed: Arc<FeedInner>,
     project_root: PathBuf,
 }
@@ -87,13 +143,13 @@ impl FileWatcher {
     ) -> Result<(Self, FileWatcherFeed), FileWatcherError> {
         let acc_for_cb = Arc::clone(&accumulator);
         HANDOFF.with(|h| h.borrow_mut().take());
-        let mut debouncer = new_debouncer_opt::<_, ExternalWatcher, RecommendedCache>(
+        let mut debouncer = new_debouncer_opt::<_, ExternalWatcher, WatchCache>(
             DEFAULT_DEBOUNCE,
             None,
             move |result: DebounceEventResult| {
                 handle_events(&acc_for_cb, result);
             },
-            RecommendedCache::new(),
+            WatchCache::default(),
             notify::Config::default(),
         )
         .map_err(FileWatcherError::Notify)?;
@@ -415,6 +471,80 @@ mod tests {
             set.is_empty(),
             "denied dirs should never enter the dirty set"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_id_cache_skips_hard_denied_dirs() {
+        use notify_debouncer_full::FileIdCache;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::write(root.join("src/deep/a.rs"), "a").unwrap();
+        std::fs::write(root.join("node_modules/pkg/i.js"), "i").unwrap();
+        std::fs::write(root.join("src/target/o.bin"), "o").unwrap();
+
+        let mut cache = FilteredFileIdCache::default();
+        cache.add_path(&root, RecursiveMode::Recursive);
+        assert!(cache.cached_file_id(&root.join("src/deep/a.rs")).is_some());
+        assert!(cache.cached_file_id(&root.join("src/deep")).is_some());
+        assert!(cache.cached_file_id(&root.join("node_modules")).is_none());
+        assert!(cache
+            .cached_file_id(&root.join("node_modules/pkg/i.js"))
+            .is_none());
+        assert!(cache
+            .cached_file_id(&root.join("src/target/o.bin"))
+            .is_none());
+
+        // A denied path handed in directly (a create event) is not recorded either.
+        cache.add_path(
+            &root.join("node_modules/pkg/i.js"),
+            RecursiveMode::Recursive,
+        );
+        assert!(cache
+            .cached_file_id(&root.join("node_modules/pkg/i.js"))
+            .is_none());
+
+        cache.remove_path(&root.join("src/deep"));
+        assert!(cache.cached_file_id(&root.join("src/deep/a.rs")).is_none());
+    }
+
+    // The debouncer must still pair a cookie-less rename (what macOS FSEvents
+    // delivers) into one from→to event for a tracked file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cookieless_rename_is_still_paired_through_the_feed() {
+        use notify::event::{ModifyKind, RenameMode};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let from = root.join("src/old.rs");
+        let to = root.join("src/new.rs");
+        std::fs::write(&from, "x").unwrap();
+
+        let acc = Arc::new(DirtyPathAccumulator::new(root.clone()));
+        acc.set_active("t", "m");
+        let (_watcher, feed) = FileWatcher::attach(root.clone(), Arc::clone(&acc)).unwrap();
+
+        std::fs::rename(&from, &to).unwrap();
+        let any = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        assert!(feed.feed(&root, &Ok(event(any, vec![from]))));
+        assert!(feed.feed(&root, &Ok(event(any, vec![to]))));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let set = acc.peek_active().unwrap();
+            if set.removed.contains("src/old.rs") && set.modified.contains("src/new.rs") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rename not delivered: {set:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     #[test]

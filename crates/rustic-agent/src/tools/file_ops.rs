@@ -1004,7 +1004,14 @@ async fn execute_read_file_one(params: Value, context: &ToolContext) -> Result<T
         if let Ok(metadata) = std::fs::metadata(&full_path) {
             if metadata.is_file() {
                 let norm_start = start_line.unwrap_or(1).max(1);
-                let norm_end = end_line.unwrap_or(DEFAULT_READ_LIMIT).max(norm_start);
+                // An offset with no limit reads to the end of the file, so
+                // only an equally open-ended earlier read could cover it.
+                let norm_end = match (start_line, end_line) {
+                    (_, Some(end)) => end,
+                    (Some(_), None) => usize::MAX,
+                    (None, None) => DEFAULT_READ_LIMIT,
+                }
+                .max(norm_start);
                 if context.file_read_registry.already_covered(
                     &full_path,
                     crate::tools::ReadUnit::Lines,
@@ -1283,6 +1290,47 @@ mod large_file_read_tests {
         let (ctx, rx) = ToolContext::new_test(root.to_path_buf());
         std::mem::forget(rx);
         execute_read_file_one(params, &ctx).await.unwrap()
+    }
+
+    /// Tracker issue #42: after a truncated default read, `offset` with no
+    /// `limit` was checked as a one-line range and bounced off FILE_UNCHANGED.
+    #[tokio::test]
+    async fn offset_without_limit_reads_on_after_a_truncated_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (1..=764).map(|n| format!("row {n}\n")).collect();
+        std::fs::write(dir.path().join("long.txt"), &body).unwrap();
+        let (ctx, rx) = ToolContext::new_test(dir.path().to_path_buf());
+        std::mem::forget(rx);
+
+        let first = execute_read_file_one(json!({ "path": "long.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(first.content.contains("showing lines 1-500 of 764 total"));
+
+        let rest = execute_read_file_one(json!({ "path": "long.txt", "offset": 500 }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            !rest.content.starts_with("FILE_UNCHANGED"),
+            "{}",
+            rest.content
+        );
+        let lines: Vec<&str> = rest.content.lines().collect();
+        assert_eq!(lines.first(), Some(&"500: row 500"));
+        assert_eq!(lines.last(), Some(&"764: row 764"));
+
+        // A range that really was shown is still answered with the stub.
+        let again = execute_read_file_one(
+            json!({ "path": "long.txt", "offset": 10, "limit": 20 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            again.content.starts_with("FILE_UNCHANGED"),
+            "{}",
+            again.content
+        );
     }
 
     /// Tracker issue #18: a window of a file over 256 KB used to fail whatever its size.

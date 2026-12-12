@@ -211,7 +211,8 @@ fn index_one(
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    let tree = match ts.parse(path, mtime, &bytes) {
+    // The index reads each tree once, so it is not put in the tree cache.
+    let tree = match ts.parse_uncached(path, mtime, &bytes) {
         Some(t) => t,
         None => return Ok(0),
     };

@@ -73,6 +73,19 @@ impl WorkspaceTreesitter {
         Some(tree)
     }
 
+    /// Parse `source` for `path` without storing the result. For bulk passes
+    /// (the symbol-index build) that read each tree once: caching them would
+    /// only fill the cache with trees nobody asks for again.
+    pub fn parse_uncached(&self, path: &Path, mtime: SystemTime, source: &[u8]) -> Option<Tree> {
+        let lang_name = language_for_path(path)?;
+        if let Some(cached) = self.cache.get(path, mtime) {
+            return Some(cached);
+        }
+        let language = rustic_core::syntax::LanguageRegistry::get_language(lang_name)?;
+        self.pool
+            .with_parser(lang_name, language, |parser| parser.parse(source, None))
+    }
+
     /// Drop the cached tree for `path`. Called by edit tools after a
     /// successful write so the next read reparses against the new bytes,
     /// and by the file-watcher path for external changes (P1.2).
@@ -117,6 +130,17 @@ mod tests {
             tree1.root_node().byte_range(),
             tree2.root_node().byte_range()
         );
+    }
+
+    #[test]
+    fn parse_uncached_returns_tree_without_caching() {
+        let ws = WorkspaceTreesitter::new();
+        let path = PathBuf::from("hello.rs");
+        let tree = ws
+            .parse_uncached(&path, SystemTime::UNIX_EPOCH, b"fn main() {}")
+            .expect("parse rust source");
+        assert_eq!(tree.root_node().kind(), "source_file");
+        assert_eq!(ws.cache_len(), 0);
     }
 
     #[test]

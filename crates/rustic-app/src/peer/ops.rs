@@ -2112,6 +2112,8 @@ pub async fn pull_files(
     if !archive {
         handle.set_can_pause();
     }
+    // The file being received, so a cancel can discard its partial copy.
+    let mut in_progress: Option<std::path::PathBuf> = None;
     let result = async {
         let request = consent::TransferRequest {
             kind: "pull".into(),
@@ -2146,6 +2148,7 @@ pub async fn pull_files(
                 std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 continue;
             }
+            in_progress = Some(target.clone());
             loop {
                 checkpoint(&handle).await?;
                 match fetch_file(
@@ -2164,6 +2167,7 @@ pub async fn pull_files(
                     Err(Fail::Fatal(e)) => return Err(format!("{}: {e}", entry.rel)),
                 }
             }
+            in_progress = None;
             done += entry.size;
             summary.files += 1;
             summary.bytes += entry.size;
@@ -2172,6 +2176,12 @@ pub async fn pull_files(
         Ok(summary)
     }
     .await;
+    // A cancelled pull will not be resumed, so its half-received file goes.
+    if result.is_err() && handle.is_cancelled() {
+        if let Some(target) = &in_progress {
+            let _ = std::fs::remove_file(super::files::part_path(target));
+        }
+    }
     handle.finish(
         result
             .as_ref()
