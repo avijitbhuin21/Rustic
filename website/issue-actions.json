@@ -72,6 +72,7 @@
     { "id": "2026-12-18-fix-53", "op": "fix", "issue": 53, "resolution": "Fixed in source, ships in v0.8.9 (Automedon 0.3.0): elements with a pointer cursor or a click handler get a uid as \"clickable\" (their inner text nodes don't), and clicking them fires the listener." },
     { "id": "2026-12-18-fix-54", "op": "fix", "issue": 54, "resolution": "Fixed in source, ships in v0.8.9: Automedon 0.3.0 sends screenshots as JPEG capped at 1280 px (PNG on request, max_size to change), and Rustic now attaches MCP image results as real images instead of pasting their base64 into the text." },
     { "id": "2026-12-18-fix-55", "op": "fix", "issue": 55, "resolution": "Fixed in source, ships in v0.8.9 (Automedon 0.3.0): fill can type keystroke by keystroke (keystrokes=true), and does so by default for search and autocomplete inputs, so their listeners fire." },
-    { "id": "2026-12-18-fix-56", "op": "fix", "issue": 56, "resolution": "Fixed in source, ships in v0.8.9. Built-in tools read integers strictly, so a slot sent as 660.0 (as some providers encode numbers) or as \"660\" was rejected. Arguments of every built-in tool are now converted to the type its schema declares before it runs, so read_history and similar integer parameters accept both forms." }
+    { "id": "2026-12-18-fix-56", "op": "fix", "issue": 56, "resolution": "Fixed in source, ships in v0.8.9. Built-in tools read integers strictly, so a slot sent as 660.0 (as some providers encode numbers) or as \"660\" was rejected. Arguments of every built-in tool are now converted to the type its schema declares before it runs, so read_history and similar integer parameters accept both forms." },
+    { "id": "2026-12-18-release-0.8.9", "op": "release", "version": "0.8.9" }
   ]
 }
