@@ -320,7 +320,7 @@ test result: <span class="mt-ok">ok</span>. 3 passed; 0 failed</code></pre>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
             </div>
             <h3>A browser the agent can drive</h3>
-            <p>Embedded Chromium with DevTools access: click, type, fill forms, read the console, inspect network requests, take screenshots, run Lighthouse. It verifies its own UI work instead of guessing.</p>
+            <p>A built-in browser, no setup: agents click, type, fill forms, upload files and take screenshots to check their own work. Each chat gets its own tabs, logins stay in per-person profiles on your machine, and anything that pays, deletes or sends asks you first, unless the chat runs in Full auto. Claude Code and Codex use it too.</p>
           </article>
 
           <article class="card span-2 reveal" data-spot data-tilt>
@@ -383,6 +383,13 @@ test result: <span class="mt-ok">ok</span>. 3 passed; 0 failed</code></pre>
           </li>
           <li class="step reveal" data-spot>
             <span class="step-num">04</span>
+            <div>
+              <h3 class="step-title" data-split="words">One chat above every project</h3>
+              <p>The All projects chat reads any project, starts tasks in them (Claude Code and Codex included) and is woken when they finish or need you. Ask about "the chat where we fixed the login bug" and it finds that conversation, in any project, and picks it up.</p>
+            </div>
+          </li>
+          <li class="step reveal" data-spot>
+            <span class="step-num">05</span>
             <div>
               <h3 class="step-title" data-split="words">Memory that survives the session</h3>
               <p>A fragmented project memory the agent reads at task start and writes back at the end — conventions, gotchas, decisions — so it stops repeating itself.</p>
