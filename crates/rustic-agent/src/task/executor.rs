@@ -345,10 +345,12 @@ pub(crate) async fn gate_mcp_call(
 ///   the per-client lock held, so different servers in the same read batch
 ///   run in parallel. `reconnect_for_tool` transparently re-establishes a
 ///   connection dropped after an earlier broken/timed-out call.
-/// - 5.4/8.1: the per-request deadline lives inside `McpClient` — a timeout
-///   there marks the client broken (late replies to the timed-out id are
-///   discarded by id-matching) and we drop it here so the next call
-///   reconnects. The outer tokio timeout is only a safety net for transports
+/// - 5.4/8.1: the per-request deadline lives inside `McpClient` and is
+///   derived per call (tool's own `timeout_s` + grace; longer base for the
+///   bundled browser). A first stdio timeout cancels the request and keeps
+///   the client (late replies are discarded by id-matching); repeated
+///   timeouts or a desync mark it broken and we drop it here so the next
+///   call reconnects. The outer tokio timeout is only a safety net for transports
 ///   without their own read deadline; when it fires, the abandoned
 ///   spawn_blocking closure may still hold the per-client mutex, so the
 ///   client is dropped from the manager WITHOUT touching that mutex.
@@ -358,12 +360,12 @@ pub(crate) async fn call_mcp_tool(
     tool_input: serde_json::Value,
     mcp_tool_defs: &[ToolDef],
     project_root: &std::path::Path,
-    session: Option<(&str, &str)>,
+    session: Option<(&str, &str, bool)>,
 ) -> ToolOutput {
     // Tracker #25: a server added mid-run (add_mcp_server) is missing from the
     // run's captured defs, so its numeric args went out as strings. The routed
     // server's cached schema is the authority; the captured list is a fallback.
-    let live = {
+    let (live, is_bundled) = {
         let (mcp, root, name) = (
             Arc::clone(mcp),
             project_root.to_path_buf(),
@@ -371,11 +373,13 @@ pub(crate) async fn call_mcp_tool(
         );
         tokio::task::spawn_blocking(move || {
             let mgr = mcp.lock().unwrap_or_else(|p| p.into_inner());
-            mgr.routed_tool_def(Some(&root), &name)
+            (
+                mgr.routed_tool_def(Some(&root), &name),
+                mgr.bundled_config_for_tool(Some(&root), &name).is_some(),
+            )
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or((None, false))
     };
     let live_defs;
     let mcp_tool_defs = match live {
@@ -393,10 +397,26 @@ pub(crate) async fn call_mcp_tool(
             attachments: Vec::new(),
         };
     }
+    // Tracker #46: long-waiting tools (the browser's wait_for_user defaults to
+    // 900s) must not hit the generic 300s deadline.
+    let request_timeout_secs = crate::mcp::client::tool_call_timeout_secs(
+        mcp_tool_defs
+            .iter()
+            .find(|d| d.name == tool_name)
+            .map(|d| &d.parameters),
+        &tool_input,
+        if is_bundled {
+            crate::mcp::client::BUNDLED_BROWSER_TIMEOUT_SECS
+        } else {
+            crate::mcp::client::MCP_REQUEST_TIMEOUT_SECS
+        },
+    );
+    let outer_timeout_secs = request_timeout_secs
+        + (MCP_CALL_TIMEOUT_SECS - crate::mcp::client::MCP_REQUEST_TIMEOUT_SECS);
     let mcp_call = Arc::clone(mcp);
     let name = tool_name.to_string();
     let root = project_root.to_path_buf();
-    let session = session.map(|(t, l)| {
+    let session = session.map(|(t, l, full_auto)| {
         (
             t.to_string(),
             if l.trim().is_empty() {
@@ -404,13 +424,14 @@ pub(crate) async fn call_mcp_tool(
             } else {
                 l.to_string()
             },
+            full_auto,
         )
     });
     // Set when the call went through a task's own session, so a timeout drops that one.
     let task_key: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::default();
     let task_key_in = Arc::clone(&task_key);
     let call_result = tokio::time::timeout(
-        std::time::Duration::from_secs(MCP_CALL_TIMEOUT_SECS),
+        std::time::Duration::from_secs(outer_timeout_secs),
         tokio::task::spawn_blocking(move || {
             // The bundled browser gets one client per task (its own session
             // and tabs); everything else shares the server's client.
@@ -418,10 +439,10 @@ pub(crate) async fn call_mcp_tool(
                 let mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
                 mgr.bundled_config_for_tool(Some(&root), &name)
             });
-            if let (Some(cfg), Some((task_id, label))) = (bundled, session) {
+            if let (Some(cfg), Some((task_id, label, full_auto))) = (bundled, session) {
                 let existing = {
-                    let mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
-                    mgr.task_client(&cfg.id, &task_id)
+                    let mut mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
+                    mgr.task_client_in_mode(&cfg.id, &task_id, full_auto)
                 };
                 let client = match existing {
                     Some(c) => c,
@@ -429,13 +450,20 @@ pub(crate) async fn call_mcp_tool(
                         // Connect off the manager lock: spawning the bridge
                         // must never stall other tasks' tool calls.
                         let fresh = crate::mcp::client::McpClient::connect(
-                            crate::mcp::task_session_config(&cfg, &label),
+                            crate::mcp::task_session_config(
+                                &cfg,
+                                &label,
+                                &task_id,
+                                Some(&root),
+                                full_auto,
+                            ),
                         )?;
                         let mut mgr = mcp_call.lock().unwrap_or_else(|p| p.into_inner());
-                        mgr.insert_task_client(
+                        mgr.insert_task_client_in_mode(
                             &cfg.id,
                             &task_id,
                             Arc::new(std::sync::Mutex::new(fresh)),
+                            full_auto,
                         )
                     }
                 };
@@ -443,7 +471,7 @@ pub(crate) async fn call_mcp_tool(
                     Some((cfg.id.clone(), task_id.clone()));
                 let (result, broken) = {
                     let mut guard = client.lock().unwrap_or_else(|p| p.into_inner());
-                    let r = guard.call_tool(&name, tool_input);
+                    let r = guard.call_tool_with_timeout(&name, tool_input, request_timeout_secs);
                     (r, guard.is_broken())
                 };
                 if broken {
@@ -463,7 +491,7 @@ pub(crate) async fn call_mcp_tool(
             let result = match client {
                 Some(c) => {
                     let mut guard = c.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.call_tool(&name, tool_input)
+                    guard.call_tool_with_timeout(&name, tool_input, request_timeout_secs)
                 }
                 None => Err(anyhow::anyhow!("No MCP server provides tool: {}", name)),
             };
@@ -501,17 +529,13 @@ pub(crate) async fn call_mcp_tool(
             ToolOutput {
                 content: format!(
                     "MCP tool call timed out after {}s — the server stopped responding mid-request. The connection was dropped and will be re-established on the next call (or toggle the server in Settings → Tools & MCP).",
-                    MCP_CALL_TIMEOUT_SECS
+                    outer_timeout_secs
                 ),
                 is_error: true,
                 attachments: Vec::new(),
             }
         }
-        Ok(Ok(Ok(val))) => ToolOutput {
-            content: val.to_string(),
-            is_error: false,
-            attachments: Vec::new(),
-        },
+        Ok(Ok(Ok(val))) => mcp_result_to_output(&val),
         Ok(Ok(Err(e))) => ToolOutput {
             content: format!("MCP tool error: {}", e),
             is_error: true,
@@ -522,6 +546,73 @@ pub(crate) async fn call_mcp_tool(
             is_error: true,
             attachments: Vec::new(),
         },
+    }
+}
+
+/// Turn an MCP `tools/call` result into tool output: text blocks become the
+/// text, image blocks become image attachments instead of base64 in the text
+/// (tracker #54), and the server's `isError` is kept. A result without a
+/// `content` list falls back to its JSON.
+pub(crate) fn mcp_result_to_output(val: &serde_json::Value) -> ToolOutput {
+    use base64::Engine as _;
+    let Some(blocks) = val.get("content").and_then(|c| c.as_array()) else {
+        return ToolOutput {
+            content: val.to_string(),
+            is_error: false,
+            attachments: Vec::new(),
+        };
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut attachments = Vec::new();
+    for b in blocks {
+        match b.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "text" => {
+                if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                    texts.push(t.to_string());
+                }
+            }
+            "image" => {
+                let decoded = b.get("data").and_then(|d| d.as_str()).and_then(|d| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(d.trim())
+                        .ok()
+                });
+                match decoded.and_then(|bytes| {
+                    crate::tools::sniff_image_media_type(&bytes).map(|m| (m, bytes))
+                }) {
+                    Some((media_type, data)) => {
+                        attachments.push(crate::tools::ToolAttachment::Image {
+                            media_type: media_type.to_string(),
+                            data,
+                        });
+                        texts.push("[image attached]".into());
+                    }
+                    None => texts.push("[image block could not be decoded]".into()),
+                }
+            }
+            "resource" => {
+                let r = b.get("resource").unwrap_or(&serde_json::Value::Null);
+                match r.get("text").and_then(|t| t.as_str()) {
+                    Some(t) => texts.push(t.to_string()),
+                    None => texts.push(format!(
+                        "[resource {}]",
+                        r.get("uri").and_then(|u| u.as_str()).unwrap_or("")
+                    )),
+                }
+            }
+            _ => texts.push(b.to_string()),
+        }
+    }
+    if let Some(s) = val.get("structuredContent").filter(|_| texts.is_empty()) {
+        texts.push(s.to_string());
+    }
+    ToolOutput {
+        content: texts.join("\n"),
+        is_error: val
+            .get("isError")
+            .and_then(|e| e.as_bool())
+            .unwrap_or(false),
+        attachments,
     }
 }
 
@@ -3443,6 +3534,8 @@ impl TaskExecutor {
                                     Some((
                                         context.task_id.as_str(),
                                         context.session_label.as_str(),
+                                        context.permissions()
+                                            == crate::task::permissions::PermissionLevel::FullAuto,
                                     )),
                                 )
                                 .await
@@ -3546,20 +3639,20 @@ impl TaskExecutor {
                 // Build the tool's future, then race it against cancellation so a
                 // long-running write/execute tool (e.g. `run_command`) can be
                 // interrupted mid-flight rather than blocking the executor.
-                let tool_fut = async {
-                    if is_builtin_check {
-                        self.execute_builtin(tool_name, tool_id, tool_input.clone(), context)
-                            .await
-                            .unwrap_or_else(|e| ToolOutput {
-                                content: format!("Tool error: {}", e),
-                                is_error: true,
-                                attachments: Vec::new(),
-                            })
-                    } else if let Some(mcp) = &context.mcp_manager {
-                        match gate_mcp_call(context, tool_name, tool_input).await {
-                            Some(refusal) => refusal,
-                            None => {
-                                call_mcp_tool(
+                let tool_fut =
+                    async {
+                        if is_builtin_check {
+                            self.execute_builtin(tool_name, tool_id, tool_input.clone(), context)
+                                .await
+                                .unwrap_or_else(|e| ToolOutput {
+                                    content: format!("Tool error: {}", e),
+                                    is_error: true,
+                                    attachments: Vec::new(),
+                                })
+                        } else if let Some(mcp) = &context.mcp_manager {
+                            match gate_mcp_call(context, tool_name, tool_input).await {
+                                Some(refusal) => refusal,
+                                None => call_mcp_tool(
                                     mcp,
                                     tool_name,
                                     tool_input.clone(),
@@ -3568,19 +3661,20 @@ impl TaskExecutor {
                                     Some((
                                         context.task_id.as_str(),
                                         context.session_label.as_str(),
+                                        context.permissions()
+                                            == crate::task::permissions::PermissionLevel::FullAuto,
                                     )),
                                 )
-                                .await
+                                .await,
+                            }
+                        } else {
+                            ToolOutput {
+                                content: format!("Unknown tool: {}", tool_name),
+                                is_error: true,
+                                attachments: Vec::new(),
                             }
                         }
-                    } else {
-                        ToolOutput {
-                            content: format!("Unknown tool: {}", tool_name),
-                            is_error: true,
-                            attachments: Vec::new(),
-                        }
-                    }
-                };
+                    };
                 let result = match await_or_cancel(context.cancel_token.as_ref(), tool_fut).await {
                     Some(r) => r,
                     None => {
@@ -5456,6 +5550,41 @@ mod goal_loop_tests {
             "no goal event once the goal is gone"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod mcp_result_tests {
+    use super::mcp_result_to_output;
+    use crate::tools::ToolAttachment;
+    use base64::Engine as _;
+    use serde_json::json;
+
+    /// Tracker #54: an image block becomes an attachment, not base64 in the text.
+    #[test]
+    fn image_blocks_become_attachments_and_is_error_is_kept() {
+        let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let out = mcp_result_to_output(&json!({"content": [
+            {"type": "text", "text": "tab 3 at 1280x800"},
+            {"type": "image", "data": b64, "mimeType": "image/jpeg"}
+        ]}));
+        assert_eq!(out.content, "tab 3 at 1280x800\n[image attached]");
+        assert!(!out.is_error);
+        match &out.attachments[..] {
+            [ToolAttachment::Image { media_type, data }] => {
+                assert_eq!(media_type, "image/png", "sniffed, not the declared type");
+                assert_eq!(data.len(), png.len());
+            }
+            other => panic!("{other:?}"),
+        }
+        let bad = mcp_result_to_output(
+            &json!({"content": [{"type": "text", "text": "no such tab"}], "isError": true}),
+        );
+        assert!(bad.is_error);
+        assert_eq!(bad.content, "no such tab");
+        let raw = mcp_result_to_output(&json!({"label": "x"}));
+        assert_eq!(raw.content, r#"{"label":"x"}"#);
     }
 }
 

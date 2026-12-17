@@ -136,6 +136,10 @@ fn connect_and_list(cfg: &McpServerConfig) -> ConnectOutcome {
     }
 }
 
+/// Longest a turn waits at start for its project's MCP servers to connect.
+/// A server still connecting after this joins a later turn (issue 20).
+const TURN_CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// Wakes threads waiting for background connects to settle.
 #[derive(Default)]
 struct ConnectSignal {
@@ -155,12 +159,21 @@ impl ConnectSignal {
         self.changed.notify_all();
     }
 
-    /// Block until the generation moves past `seen`.
-    fn wait_past(&self, seen: u64) {
+    /// Block until the generation moves past `seen` or `deadline` passes; false on timeout.
+    fn wait_past_until(&self, seen: u64, deadline: std::time::Instant) -> bool {
         let mut g = self.generation.lock().unwrap_or_else(|p| p.into_inner());
         while *g == seen {
-            g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            g = self
+                .changed
+                .wait_timeout(g, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
+        true
     }
 }
 
@@ -227,6 +240,10 @@ pub struct McpManager {
     /// Bundled-server clients, one per (server id, task id): each task's
     /// browser session (its own tabs). Calls never queue behind another task's.
     task_clients: HashMap<(String, String), SharedClient>,
+    /// Whether each task client was connected in full auto. medon fixes the
+    /// mode at connect time, so a chat that changes mode gets a new session
+    /// (same session key, so it keeps its tabs).
+    task_full_auto: HashMap<(String, String), bool>,
 }
 
 /// Config id of the bundled Automedon browser. Sorts before `project-…` and
@@ -285,6 +302,7 @@ impl McpManager {
             project_consents: HashMap::new(),
             project_disabled: HashMap::new(),
             task_clients: HashMap::new(),
+            task_full_auto: HashMap::new(),
         }
     }
 
@@ -355,6 +373,22 @@ impl McpManager {
             .cloned()
     }
 
+    /// The task's session client if it was connected in `full_auto` mode; a client in the other mode is dropped so the caller reconnects.
+    pub fn task_client_in_mode(
+        &mut self,
+        server_id: &str,
+        task_id: &str,
+        full_auto: bool,
+    ) -> Option<SharedClient> {
+        let key = (server_id.to_string(), task_id.to_string());
+        let client = self.task_clients.get(&key).cloned()?;
+        if self.task_full_auto.get(&key).copied().unwrap_or(false) == full_auto {
+            return Some(client);
+        }
+        self.drop_task_client(server_id, task_id);
+        None
+    }
+
     /// Store a freshly connected task client; an existing one (a concurrent
     /// connect won the race) is kept and returned instead.
     pub fn insert_task_client(
@@ -363,21 +397,32 @@ impl McpManager {
         task_id: &str,
         client: SharedClient,
     ) -> SharedClient {
+        self.insert_task_client_in_mode(server_id, task_id, client, false)
+    }
+
+    /// `insert_task_client`, recording whether the session was connected in full auto.
+    pub fn insert_task_client_in_mode(
+        &mut self,
+        server_id: &str,
+        task_id: &str,
+        client: SharedClient,
+        full_auto: bool,
+    ) -> SharedClient {
         let key = (server_id.to_string(), task_id.to_string());
         if let Some(existing) = self.task_clients.get(&key) {
             release_client(client);
             return Arc::clone(existing);
         }
-        self.task_clients.insert(key, Arc::clone(&client));
+        self.task_clients.insert(key.clone(), Arc::clone(&client));
+        self.task_full_auto.insert(key, full_auto);
         client
     }
 
     /// Drop one task's client on `server_id` (broken or timed out).
     pub fn drop_task_client(&mut self, server_id: &str, task_id: &str) {
-        if let Some(c) = self
-            .task_clients
-            .remove(&(server_id.to_string(), task_id.to_string()))
-        {
+        let key = (server_id.to_string(), task_id.to_string());
+        self.task_full_auto.remove(&key);
+        if let Some(c) = self.task_clients.remove(&key) {
             release_client(c);
         }
     }
@@ -393,6 +438,7 @@ impl McpManager {
             .cloned()
             .collect();
         for k in &keys {
+            self.task_full_auto.remove(k);
             if let Some(c) = self.task_clients.remove(k) {
                 release_client(c);
             }
@@ -408,6 +454,7 @@ impl McpManager {
             .cloned()
             .collect();
         for k in keys {
+            self.task_full_auto.remove(&k);
             if let Some(c) = self.task_clients.remove(&k) {
                 release_client(c);
             }
@@ -1274,19 +1321,37 @@ impl McpManager {
         }
     }
 
-    /// Block until none of `ids` has a connect in flight.
-    fn wait_for_connects(manager: &Arc<Mutex<Self>>, ids: &[String]) {
+    /// Wait until none of `ids` has a connect in flight, or until `timeout`
+    /// passes. Returns the ids still connecting at the deadline; they keep
+    /// `Connecting` and their tools join a later turn (issue 20).
+    fn wait_for_connects(
+        manager: &Arc<Mutex<Self>>,
+        ids: &[String],
+        timeout: std::time::Duration,
+    ) -> Vec<String> {
         let signal = Arc::clone(&Self::locked(manager).connect_signal);
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let seen = signal.generation();
-            let pending = {
+            let pending: Vec<String> = {
                 let mgr = Self::locked(manager);
-                ids.iter().any(|id| mgr.connecting.contains_key(id))
+                ids.iter()
+                    .filter(|id| mgr.connecting.contains_key(*id))
+                    .cloned()
+                    .collect()
             };
-            if !pending {
-                return;
+            if pending.is_empty() {
+                return pending;
             }
-            signal.wait_past(seen);
+            if !signal.wait_past_until(seen, deadline) {
+                tracing::warn!(
+                    target: "rustic::mcp",
+                    servers = ?pending,
+                    waited_s = timeout.as_secs(),
+                    "turn start: MCP servers still connecting; starting the turn without their tools"
+                );
+                return pending;
+            }
         }
     }
 
@@ -1599,9 +1664,14 @@ impl McpManager {
     }
 
     /// Connect the project's effective servers that aren't connected yet, in
-    /// parallel and off the manager lock, and wait for them. A connect another
-    /// caller already started (prewarm, the settings list) is joined, not repeated.
-    fn connect_project_and_wait(manager: &Arc<Mutex<Self>>, root: &Path) {
+    /// parallel and off the manager lock, and wait for them up to `timeout`.
+    /// A connect another caller already started (prewarm, the settings list)
+    /// is joined, not repeated.
+    fn connect_project_and_wait(
+        manager: &Arc<Mutex<Self>>,
+        root: &Path,
+        timeout: std::time::Duration,
+    ) -> Vec<String> {
         let (ids, jobs) = {
             let mut mgr = Self::locked(manager);
             mgr.sweep_broken_clients();
@@ -1610,7 +1680,7 @@ impl McpManager {
             (ids, jobs)
         };
         Self::spawn_connects(manager, jobs);
-        Self::wait_for_connects(manager, &ids);
+        Self::wait_for_connects(manager, &ids, timeout)
     }
 
     /// Load both scopes (project scope stays consent-gated) and start
@@ -1638,15 +1708,16 @@ impl McpManager {
         manager: &std::sync::Arc<std::sync::Mutex<Self>>,
         root: &Path,
     ) -> McpTurnTools {
-        Self::tools_for_turn_with_ttl(manager, root, TOOL_CACHE_TTL)
+        Self::tools_for_turn_with_ttl(manager, root, TOOL_CACHE_TTL, TURN_CONNECT_WAIT)
     }
 
     fn tools_for_turn_with_ttl(
         manager: &std::sync::Arc<std::sync::Mutex<Self>>,
         root: &Path,
         max_age: std::time::Duration,
+        connect_wait: std::time::Duration,
     ) -> McpTurnTools {
-        Self::connect_project_and_wait(manager, root);
+        Self::connect_project_and_wait(manager, root, connect_wait);
         let (turn, jobs) = {
             let mut mgr = Self::locked(manager);
             let turn = McpTurnTools {
@@ -1926,17 +1997,51 @@ pub fn project_key(root: &Path) -> String {
 }
 
 /// The bundled server's command for one task's session: `--label <label>`
-/// names that session's tabs (shown on the tab badge and in `list_tabs`).
-pub fn task_session_config(cfg: &McpServerConfig, label: &str) -> McpServerConfig {
+/// names that session's tabs (shown on the tab badge and in `list_tabs`), and
+/// [`browser_session_env`] adds the per-session settings.
+pub fn task_session_config(
+    cfg: &McpServerConfig,
+    label: &str,
+    session_key: &str,
+    upload_root: Option<&Path>,
+    full_auto: bool,
+) -> McpServerConfig {
     let mut c = cfg.clone();
-    if let McpTransport::Stdio { args, .. } = &mut c.transport {
+    if let McpTransport::Stdio { args, env, .. } = &mut c.transport {
         let label: String = label.trim().chars().take(60).collect();
         if !label.is_empty() {
             args.push("--label".into());
             args.push(label);
         }
+        env.extend(browser_session_env(session_key, upload_root, full_auto));
     }
     c
+}
+
+/// Env for one medon browser session. `MEDON_SESSION_KEY` lets a reconnected
+/// session keep its tabs (tracker #49), `MEDON_UPLOAD_ROOTS` is the folder
+/// `upload_file` may read without asking (tracker #47), and `MEDON_FULL_AUTO`
+/// skips in-browser confirmations, sent only for chats in full auto. They are
+/// env vars, not flags, because older medon builds exit on unknown flags.
+pub fn browser_session_env(
+    session_key: &str,
+    upload_root: Option<&Path>,
+    full_auto: bool,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if !session_key.trim().is_empty() {
+        env.push(("MEDON_SESSION_KEY".into(), session_key.trim().to_string()));
+    }
+    if let Some(root) = upload_root.filter(|r| r.is_absolute()) {
+        env.push((
+            "MEDON_UPLOAD_ROOTS".into(),
+            root.to_string_lossy().into_owned(),
+        ));
+    }
+    if full_auto {
+        env.push(("MEDON_FULL_AUTO".into(), "1".into()));
+    }
+    env
 }
 
 /// Config-id prefix for the project-scope servers of `root`, so two projects
@@ -2397,7 +2502,8 @@ done
         // The server changes its tools; a zero TTL makes the cache stale.
         std::fs::write(&tool_file, "beta").unwrap();
         std::thread::sleep(Duration::from_millis(5));
-        let second = McpManager::tools_for_turn_with_ttl(&mgr, &root, Duration::ZERO);
+        let second =
+            McpManager::tools_for_turn_with_ttl(&mgr, &root, Duration::ZERO, TURN_CONNECT_WAIT);
         assert_eq!(
             names(&second.tools),
             vec!["alpha"],
@@ -2420,12 +2526,47 @@ done
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 20: a server whose connect never settles must not hold turn start
+    /// past the deadline, and the turn still gets the other servers' tools.
+    #[cfg(unix)]
+    #[test]
+    fn stuck_connect_does_not_hold_the_turn_past_the_deadline() {
+        let (base, root, _tool_file, mut mgr) = fake_setup("alpha");
+        // A server that never answers `initialize`.
+        let stuck = base.join("stuck.sh");
+        std::fs::write(&stuck, "while IFS= read -r line; do :; done\n").unwrap();
+        let pool = json!({"mcpServers": {
+            "fake": {"command": "sh", "args": [base.join("server.sh"), base.join("tool")]},
+            "stuck": {"command": "sh", "args": [stuck]},
+        }});
+        let pool_path = base.join("mcp.json");
+        std::fs::write(&pool_path, pool.to_string()).unwrap();
+        mgr.load_scope(McpScope::User, &pool_path).unwrap();
+        let shared = Arc::new(Mutex::new(mgr));
+
+        let started = std::time::Instant::now();
+        let skipped =
+            McpManager::connect_project_and_wait(&shared, &root, Duration::from_millis(1500));
+        let waited = started.elapsed();
+        assert_eq!(skipped, vec!["user-stuck".to_string()]);
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        let mgr = shared.lock().unwrap();
+        assert_eq!(names(&mgr.project_tools(&root)), vec!["alpha"]);
+        assert!(
+            mgr.connecting.contains_key("user-stuck"),
+            "keeps Connecting"
+        );
+        drop(mgr);
+        shared.lock().unwrap().disconnect_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn busy_client_keeps_cache_and_is_retried_next_turn() {
         let (base, root, tool_file, mgr) = fake_setup("alpha");
         let shared = Arc::new(Mutex::new(mgr));
-        McpManager::connect_project_and_wait(&shared, &root);
+        McpManager::connect_project_and_wait(&shared, &root, TURN_CONNECT_WAIT);
         let mut mgr = shared.lock().unwrap();
         std::fs::write(&tool_file, "beta").unwrap();
         std::thread::sleep(Duration::from_millis(5));
@@ -2451,13 +2592,13 @@ done
     fn refresh_of_a_replaced_client_is_discarded() {
         let (base, root, _tool_file, mgr) = fake_setup("alpha");
         let shared = Arc::new(Mutex::new(mgr));
-        McpManager::connect_project_and_wait(&shared, &root);
+        McpManager::connect_project_and_wait(&shared, &root, TURN_CONNECT_WAIT);
         let jobs = shared.lock().unwrap().claim_stale_tools(Duration::ZERO);
         assert_eq!(jobs.len(), 1);
 
         // Reconnect while the claimed re-list is still "in flight".
         shared.lock().unwrap().drop_client("user-fake");
-        McpManager::connect_project_and_wait(&shared, &root);
+        McpManager::connect_project_and_wait(&shared, &root, TURN_CONNECT_WAIT);
         let mut mgr = shared.lock().unwrap();
         let stale_listing = ToolDef {
             name: "from-dead-session".into(),
@@ -2907,6 +3048,65 @@ done
         (base, root, mgr)
     }
 
+    /// Server whose `slow` tool never answers in time and whose `click` echoes `MEDON_SESSION_KEY`.
+    const SLOW_SERVER: &str = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{}}}\n' "$id" ;;
+    *'"slow"'*) (sleep 2; printf '{"jsonrpc":"2.0","id":%s,"result":{"late":true}}\n' "$id") & ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"key":"%s","roots":"%s","auto":"%s"}}\n' "$id" "$MEDON_SESSION_KEY" "$MEDON_UPLOAD_ROOTS" "$MEDON_FULL_AUTO" ;;
+  esac
+done
+"#;
+
+    /// Tracker issues #46/#49: one timeout cancels the request but keeps the session; the session key rides in the env.
+    #[test]
+    fn a_single_timeout_keeps_the_session_and_the_key_is_passed() {
+        let base = std::env::temp_dir().join(format!("rustic-slow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let script = base.join("server.sh");
+        std::fs::write(&script, SLOW_SERVER).unwrap();
+        let cfg = McpServerConfig {
+            id: BUNDLED_BROWSER_ID.into(),
+            name: "browser".into(),
+            transport: McpTransport::Stdio {
+                command: "sh".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: Default::default(),
+            },
+            enabled: true,
+            scope: McpScope::Bundled,
+        };
+        let mut c = client::McpClient::connect(task_session_config(
+            &cfg,
+            "My chat",
+            "task-1/helper",
+            Some(&base),
+            true,
+        ))
+        .unwrap();
+        let err = c.call_tool_with_timeout("slow", json!({}), 1).unwrap_err();
+        assert!(err.to_string().contains("stays open"), "{err}");
+        assert!(!c.is_broken());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let ok = c.call_tool("click", json!({})).unwrap();
+        assert_eq!(
+            ok["key"], "task-1/helper",
+            "late reply discarded, key passed"
+        );
+        assert_eq!(
+            ok["roots"],
+            base.to_string_lossy().as_ref(),
+            "upload root passed"
+        );
+        assert_eq!(ok["auto"], "1", "full auto passed");
+        c.call_tool_with_timeout("slow", json!({}), 1).unwrap_err();
+        let err = c.call_tool_with_timeout("slow", json!({}), 1).unwrap_err();
+        assert!(c.is_broken(), "{err}");
+        drop(c);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn bundled_browser_is_kept_out_of_files_and_wins_name_clashes() {
         let (base, root, mgr) = setup();
@@ -2957,7 +3157,7 @@ done
                     json!({}),
                     &[],
                     &root,
-                    Some((task, label)),
+                    Some((task, label, false)),
                 )
                 .await
             }
@@ -2991,6 +3191,48 @@ done
             );
             assert!(m.task_client(BUNDLED_BROWSER_ID, "task-a").is_some());
         }
+        // Switching the chat to full auto replaces its session; switching back again.
+        let before = mgr
+            .lock()
+            .unwrap()
+            .task_client(BUNDLED_BROWSER_ID, "task-b")
+            .unwrap();
+        let auto = crate::task::executor::call_mcp_tool(
+            &mgr,
+            "click",
+            json!({}),
+            &[],
+            &root,
+            Some(("task-b", "Write docs", true)),
+        )
+        .await;
+        assert!(!auto.is_error, "{}", auto.content);
+        let after = mgr
+            .lock()
+            .unwrap()
+            .task_client(BUNDLED_BROWSER_ID, "task-b")
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "full auto gets a new session"
+        );
+        let _ = call("task-b", "Write docs").await;
+        let back = mgr
+            .lock()
+            .unwrap()
+            .task_client(BUNDLED_BROWSER_ID, "task-b")
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&after, &back),
+            "leaving full auto gets a new session"
+        );
+        let _ = call("task-b", "Write docs").await;
+        let same = mgr
+            .lock()
+            .unwrap()
+            .task_client(BUNDLED_BROWSER_ID, "task-b")
+            .unwrap();
+        assert!(Arc::ptr_eq(&back, &same), "same mode reuses the session");
         assert_eq!(
             mgr.lock().unwrap().release_task_clients("task-a"),
             2,

@@ -26,6 +26,65 @@ const MCP_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// discarded by id-matching instead of being returned for the next call.
 pub const MCP_REQUEST_TIMEOUT_SECS: u64 = 300;
 
+/// Base deadline for the bundled browser: its tools wait on the user
+/// (`wait_for_user` defaults to 900s, CAPTCHA hand-offs up to 15 min).
+pub const BUNDLED_BROWSER_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// Slack added on top of a tool's own `timeout_s`, so the tool reports its
+/// own timeout before the client gives up on it.
+const TOOL_TIMEOUT_GRACE_SECS: u64 = 60;
+
+/// Upper bound for a deadline derived from a tool's arguments or schema.
+const MAX_TOOL_TIMEOUT_SECS: u64 = 6 * 60 * 60;
+
+/// Deadline for one `tools/call`: at least `base_secs`, extended to the tool's own timeout (argument, schema default, or "default N" in its description) plus grace.
+pub fn tool_call_timeout_secs(schema: Option<&Value>, args: &Value, base_secs: u64) -> u64 {
+    const KEYS: [(&str, u64); 4] = [
+        ("timeout_s", 1),
+        ("timeout_secs", 1),
+        ("timeout_seconds", 1),
+        ("timeout_ms", 0),
+    ];
+    let props = schema.and_then(|s| s.get("properties"));
+    let own = KEYS.iter().find_map(|(key, mult)| {
+        let from_args = args.get(*key).and_then(Value::as_f64);
+        let prop = props.and_then(|p| p.get(*key));
+        let from_default = prop.and_then(|p| p.get("default")).and_then(Value::as_f64);
+        let from_desc = prop
+            .and_then(|p| p.get("description"))
+            .and_then(Value::as_str)
+            .and_then(default_in_description);
+        let v = from_args.or(from_default).or(from_desc)?;
+        if v <= 0.0 {
+            return None;
+        }
+        Some(if *mult == 0 {
+            (v / 1000.0).ceil() as u64
+        } else {
+            v.ceil() as u64
+        })
+    });
+    match own {
+        Some(secs) => base_secs.max(
+            secs.saturating_add(TOOL_TIMEOUT_GRACE_SECS)
+                .min(MAX_TOOL_TIMEOUT_SECS),
+        ),
+        None => base_secs,
+    }
+}
+
+/// Number following "default" in a schema description, e.g. "(default 900)" or "default: 30".
+fn default_in_description(desc: &str) -> Option<f64> {
+    let lower = desc.to_ascii_lowercase();
+    let idx = lower.find("default")?;
+    let rest = lower[idx + "default".len()..].trim_start_matches([' ', ':', '=', 'i', 's']);
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse().ok()
+}
+
 /// Remote (Streamable HTTP / legacy SSE) transport timeouts: 30s to establish
 /// a TCP+TLS connection, `MCP_REQUEST_TIMEOUT_SECS` for any single JSON-RPC
 /// request round-trip.
@@ -44,6 +103,10 @@ pub struct McpClient {
     /// A broken client must not be reused — the owner (McpManager) drops it
     /// and reconnects lazily. See `is_broken`.
     broken: bool,
+    /// Stdio requests that timed out in a row. One timeout leaves the client
+    /// usable (late replies are discarded by id); a second suggests a hung
+    /// server, so the client is marked broken and reconnected.
+    consecutive_timeouts: u32,
     /// Names from the last `tools/list` whose annotations set `readOnlyHint`.
     read_only_tools: std::collections::HashSet<String>,
 }
@@ -130,7 +193,15 @@ impl McpClient {
                     cmd.creation_flags(0x0800_0000);
                 }
 
-                let mut child = cmd.spawn()?;
+                // Spawns are serialized process-wide. On macOS std builds the
+                // fork/exec error pipe without close-on-exec for a moment (no
+                // pipe2), so a sibling MCP spawned in that window inherits its
+                // write end and this spawn's read() never sees EOF (issue 20).
+                let mut child = {
+                    static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                    cmd.spawn()?
+                };
                 let stdin = child
                     .stdin
                     .take()
@@ -170,6 +241,7 @@ impl McpClient {
                         rx,
                     },
                     broken: false,
+                    consecutive_timeouts: 0,
                     read_only_tools: Default::default(),
                 };
 
@@ -188,6 +260,7 @@ impl McpClient {
                 Ok(Self {
                     transport: ClientTransport::Remote(transport),
                     broken: false,
+                    consecutive_timeouts: 0,
                     read_only_tools: Default::default(),
                 })
             }
@@ -241,12 +314,23 @@ impl McpClient {
     }
 
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        let resp = self.send_request(
+        self.call_tool_with_timeout(name, arguments, MCP_REQUEST_TIMEOUT_SECS)
+    }
+
+    /// `tools/call` with an explicit deadline, for tools that legitimately run longer than the default.
+    pub fn call_tool_with_timeout(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout_secs: u64,
+    ) -> Result<Value> {
+        let resp = self.send_request_with_timeout(
             "tools/call",
             Some(json!({
                 "name": name,
                 "arguments": arguments,
             })),
+            timeout_secs,
         )?;
         Ok(resp)
     }
@@ -272,6 +356,38 @@ impl McpClient {
     }
 
     fn send_request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.send_request_with_timeout(method, params, MCP_REQUEST_TIMEOUT_SECS)
+    }
+
+    /// Stdio timeout: tell the server to stop, keep the client unless timeouts repeat.
+    fn stdio_timed_out(&mut self, method: &str, id: u64, timeout_secs: u64) -> anyhow::Error {
+        self.consecutive_timeouts += 1;
+        let _ = self.send_notification(
+            "notifications/cancelled",
+            Some(json!({ "requestId": id, "reason": "client timeout" })),
+        );
+        if self.consecutive_timeouts >= 2 {
+            self.broken = true;
+            anyhow::anyhow!(
+                "MCP request '{}' timed out after {}s (second timeout in a row) — connection marked broken; it will be re-established",
+                method,
+                timeout_secs
+            )
+        } else {
+            anyhow::anyhow!(
+                "MCP request '{}' timed out after {}s — the request was cancelled; the connection stays open",
+                method,
+                timeout_secs
+            )
+        }
+    }
+
+    fn send_request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout_secs: u64,
+    ) -> Result<Value> {
         if self.is_broken() {
             return Err(anyhow::anyhow!(
                 "MCP client is broken (a previous request timed out or the stream desynced) — reconnect the server"
@@ -304,17 +420,11 @@ impl McpClient {
                 // - replies are matched by JSON-RPC id, so a late reply to an
                 //   earlier timed-out id is discarded, never returned here.
                 let rx = rx.as_ref().ok_or(anyhow::anyhow!("No stdout"))?;
-                let deadline =
-                    std::time::Instant::now() + Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
                 loop {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {
-                        self.broken = true;
-                        return Err(anyhow::anyhow!(
-                            "MCP request '{}' timed out after {}s — connection marked broken; it will be re-established",
-                            method,
-                            MCP_REQUEST_TIMEOUT_SECS
-                        ));
+                        return Err(self.stdio_timed_out(method, id, timeout_secs));
                     }
                     match rx.recv_timeout(remaining) {
                         Ok(Ok(line)) => {
@@ -340,6 +450,7 @@ impl McpClient {
                             if resp.result.is_none() && resp.error.is_none() {
                                 continue;
                             }
+                            self.consecutive_timeouts = 0;
                             return unwrap_rpc(resp);
                         }
                         Ok(Err(e)) => {
@@ -349,12 +460,7 @@ impl McpClient {
                             return Err(e);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            self.broken = true;
-                            return Err(anyhow::anyhow!(
-                                "MCP request '{}' timed out after {}s — connection marked broken; it will be re-established",
-                                method,
-                                MCP_REQUEST_TIMEOUT_SECS
-                            ));
+                            return Err(self.stdio_timed_out(method, id, timeout_secs));
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             self.broken = true;
@@ -363,7 +469,7 @@ impl McpClient {
                     }
                 }
             }
-            ClientTransport::Remote(remote) => remote.send_request(method, params),
+            ClientTransport::Remote(remote) => remote.send_request(method, params, timeout_secs),
         }
     }
 
@@ -515,7 +621,14 @@ impl RemoteTransport {
             "params": initialize_params("2025-03-26"),
         });
 
-        match post_json(&http, &url, &headers, None, &init_req) {
+        match post_json(
+            &http,
+            &url,
+            &headers,
+            None,
+            &init_req,
+            REMOTE_REQUEST_TIMEOUT_SECS,
+        ) {
             Ok(resp) if resp.status().is_success() => {
                 // Streamable HTTP. Session id (if any) arrives on the
                 // initialize response headers, before the body is consumed.
@@ -619,7 +732,11 @@ impl RemoteTransport {
             mode: RemoteMode::Legacy { post_url, stream },
             broken: false,
         };
-        let _ = transport.send_request("initialize", Some(initialize_params("2024-11-05")))?;
+        let _ = transport.send_request(
+            "initialize",
+            Some(initialize_params("2024-11-05")),
+            REMOTE_REQUEST_TIMEOUT_SECS,
+        )?;
         transport.send_notification(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -627,7 +744,12 @@ impl RemoteTransport {
         Ok(transport)
     }
 
-    fn send_request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout_secs: u64,
+    ) -> Result<Value> {
         let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -645,6 +767,7 @@ impl RemoteTransport {
                     &self.headers,
                     self.session_id.as_deref(),
                     &body,
+                    timeout_secs,
                 )?;
                 let status = resp.status();
                 if !status.is_success() {
@@ -658,7 +781,14 @@ impl RemoteTransport {
                 unwrap_rpc(read_jsonrpc_from_response(resp, id)?)
             }
             RemoteMode::Legacy { post_url, stream } => {
-                let resp = post_json(&self.http, post_url, &self.headers, None, &body)?;
+                let resp = post_json(
+                    &self.http,
+                    post_url,
+                    &self.headers,
+                    None,
+                    &body,
+                    timeout_secs,
+                )?;
                 let status = resp.status();
                 if !status.is_success() {
                     return Err(anyhow::anyhow!(
@@ -700,7 +830,14 @@ impl RemoteTransport {
             RemoteMode::Streamable => (self.base_url.clone(), self.session_id.clone()),
             RemoteMode::Legacy { post_url, .. } => (post_url.clone(), None),
         };
-        let resp = post_json(&self.http, &url, &self.headers, session.as_deref(), msg)?;
+        let resp = post_json(
+            &self.http,
+            &url,
+            &self.headers,
+            session.as_deref(),
+            msg,
+            REMOTE_REQUEST_TIMEOUT_SECS,
+        )?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!(
                 "MCP remote notification failed: HTTP {}",
@@ -762,11 +899,12 @@ fn post_json(
     extra_headers: &HashMap<String, String>,
     session_id: Option<&str>,
     body: &Value,
+    timeout_secs: u64,
 ) -> Result<reqwest::blocking::Response> {
     let mut builder = http
         .post(url)
         .header("Accept", "application/json, text/event-stream")
-        .timeout(Duration::from_secs(REMOTE_REQUEST_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(timeout_secs))
         .json(body);
     if let Some(sid) = session_id {
         builder = builder.header("Mcp-Session-Id", sid);
@@ -1175,5 +1313,32 @@ mod tests {
         .unwrap();
         assert_eq!(tools.len(), 3);
         assert!(tools.iter().all(|t| !t.is_read_only()));
+    }
+}
+
+#[cfg(test)]
+mod tool_timeout_tests {
+    use super::*;
+
+    /// Tracker issue #46: wait_for_user's 900s default must outlast the client deadline.
+    #[test]
+    fn deadline_follows_the_tools_own_timeout() {
+        let medon = json!({"properties": {"timeout_s": {"type": ["integer", "null"], "description": "Give up after this many seconds (default 900)."}}});
+        assert_eq!(tool_call_timeout_secs(Some(&medon), &json!({}), 300), 960);
+        assert_eq!(
+            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 3000}), 300),
+            3060
+        );
+        assert_eq!(
+            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 10}), 1800),
+            1800
+        );
+        let ms = json!({"properties": {"timeout_ms": {"default": 600000}}});
+        assert_eq!(tool_call_timeout_secs(Some(&ms), &json!({}), 300), 660);
+        assert_eq!(tool_call_timeout_secs(None, &json!({}), 300), 300);
+        assert_eq!(
+            tool_call_timeout_secs(None, &json!({"timeout_s": 1e9}), 300),
+            MAX_TOOL_TIMEOUT_SECS
+        );
     }
 }
