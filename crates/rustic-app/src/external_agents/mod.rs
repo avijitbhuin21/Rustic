@@ -335,6 +335,8 @@ pub struct LaunchPlan {
 pub struct BrowserLaunch {
     pub command: String,
     pub args: Vec<String>,
+    /// Per-session settings for medon (session key, upload root, full auto).
+    pub env: Vec<(String, String)>,
     pub claude_config: Option<std::path::PathBuf>,
 }
 
@@ -390,6 +392,15 @@ pub fn build_launch_plan(
                 "mcp_servers.browser.args={}",
                 serde_json::Value::from(b.args.clone())
             )));
+            // One dotted key per variable: a JSON object is not a TOML inline table.
+            for (k, v) in &b.env {
+                parts.push("-c".into());
+                parts.push(q(&format!(
+                    "mcp_servers.browser.env.{}={}",
+                    k,
+                    serde_json::Value::from(v.clone())
+                )));
+            }
         }
     }
 
@@ -600,6 +611,10 @@ mod tests {
                 "My chat".into(),
             ],
             claude_config: Some(std::path::PathBuf::from("/cfg/browser-mcp-1.json")),
+            env: vec![
+                ("MEDON_SESSION_KEY".into(), "row-1".into()),
+                ("MEDON_FULL_AUTO".into(), "1".into()),
+            ],
         };
         let line = |kind, mode: LaunchMode| {
             build_launch_plan(
@@ -641,6 +656,11 @@ mod tests {
         );
         assert!(
             x.contains(r#"mcp_servers.browser.args=["attach","--launch","--label","My chat"]"#),
+            "{x}"
+        );
+        assert!(
+            x.contains(r#"mcp_servers.browser.env.MEDON_SESSION_KEY="row-1""#)
+                && x.contains(r#"mcp_servers.browser.env.MEDON_FULL_AUTO="1""#),
             "{x}"
         );
         assert!(

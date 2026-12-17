@@ -76,9 +76,16 @@ fn active() -> &'static std::sync::Mutex<Option<(PathBuf, bool)>> {
     A.get_or_init(Default::default)
 }
 
-/// medon's command line for a CLI agent session labelled `label` (each CLI
-/// session is its own browser session), when the browser is installed.
-pub fn cli_browser(data_dir: &Path, label: &str) -> Option<(String, Vec<String>)> {
+/// medon's command line and env for a CLI agent session labelled `label`
+/// (each CLI session is its own browser session), when the browser is
+/// installed. `session_key` should stay the same across resumes of that chat.
+pub fn cli_browser(
+    data_dir: &Path,
+    label: &str,
+    session_key: &str,
+    upload_root: Option<&Path>,
+    full_auto: bool,
+) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
     let (bin, headless) = active().lock_safe().clone()?;
     let McpTransport::Stdio {
         command, mut args, ..
@@ -91,7 +98,8 @@ pub fn cli_browser(data_dir: &Path, label: &str) -> Option<(String, Vec<String>)
         args.push("--label".into());
         args.push(label);
     }
-    Some((command, args))
+    let env = rustic_agent::mcp::browser_session_env(session_key, upload_root, full_auto);
+    Some((command, args, env))
 }
 
 /// A chat was renamed: its tabs show the new title.

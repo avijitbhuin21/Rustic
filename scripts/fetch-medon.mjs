@@ -12,8 +12,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Rustic needs `medon attach --launch` (protocol 2, Automedon 0.2.1+).
-export const MEDON_VERSION = '0.2.1';
+// Rustic needs `medon attach --launch` (protocol 2) and the session env
+// (MEDON_SESSION_KEY / MEDON_UPLOAD_ROOTS / MEDON_FULL_AUTO) of Automedon 0.3.0.
+export const MEDON_VERSION = '0.3.0';
 const REPO = 'avijitbhuin21/automedon';
 const ASSETS = {
   'aarch64-apple-darwin': 'medon-macos-arm64.tar.gz',

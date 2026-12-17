@@ -204,16 +204,38 @@ pub fn prepare(
         .and_then(|r| r.title.clone())
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| agent.label().to_string());
+    // Session key = the chat's row id (reused across resumes), so a restarted
+    // CLI session gets its browser tabs back.
+    let browser_full_auto = matches!(
+        permission,
+        super::AgentPermissionMode::Auto | super::AgentPermissionMode::Bypass
+    );
     let browser = match agent {
         AgentKind::Antigravity => None,
-        _ => crate::browser::cli_browser(app_data_dir, &browser_label).map(|(command, args)| {
+        _ => crate::browser::cli_browser(
+            app_data_dir,
+            &browser_label,
+            &row_id,
+            Some(cwd.as_path()),
+            browser_full_auto,
+        )
+        .map(|(command, args, env)| {
             let claude_config = matches!(agent, AgentKind::Claude).then(|| {
                 let p = paths.root.join(format!("browser-mcp-{row_id}.json"));
-                let body = serde_json::json!({ "mcpServers": { "browser": { "command": command, "args": args } } });
+                let env_obj: serde_json::Map<String, serde_json::Value> = env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::from(v.clone())))
+                    .collect();
+                let body = serde_json::json!({ "mcpServers": { "browser": { "command": command, "args": args, "env": env_obj } } });
                 let _ = std::fs::write(&p, body.to_string());
                 p
             });
-            super::BrowserLaunch { command, args, claude_config }
+            super::BrowserLaunch {
+                command,
+                args,
+                env,
+                claude_config,
+            }
         }),
     };
     let plan = build_launch_plan(
