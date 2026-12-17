@@ -206,6 +206,19 @@ impl Database {
         Ok(rows)
     }
 
+    /// Every CLI session in every project, most recently active first.
+    pub fn list_all_external_agent_sessions(&self) -> Result<Vec<ExternalAgentSessionRow>> {
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM external_agent_sessions
+              ORDER BY COALESCE(last_active_at, updated_at) DESC, created_at DESC"
+        );
+        let mut stmt = self.conn().prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map([], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn get_external_agent_session(&self, id: &str) -> Result<Option<ExternalAgentSessionRow>> {
         let sql = format!("SELECT {SELECT_COLS} FROM external_agent_sessions WHERE id = ?1");
         let mut stmt = self.conn().prepare_cached(&sql)?;

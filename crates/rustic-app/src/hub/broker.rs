@@ -861,6 +861,11 @@ fn truncate(s: &str, cap: usize) -> String {
     format!("{}…", s.chars().take(cap).collect::<String>())
 }
 
+/// Workspace name of a project, else its id.
+pub(crate) fn workspace_project_name(state: &AppState, project_id: &str) -> String {
+    project_name(state, project_id)
+}
+
 fn project_name(state: &AppState, project_id: &str) -> String {
     state
         .workspace
@@ -1057,6 +1062,57 @@ impl<H: HubHost> SharedHubAgents<H> {
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
+        }
+    }
+
+    /// Make a Rustic chat found by `search_chats` addressable: load its
+    /// project's chats into the task table if they aren't yet. Explains why
+    /// when it can't be (removed project, a CLI chat the user started).
+    fn ensure_chat_loaded(&self, task_id: &str) -> Result<(), String> {
+        let state = self.host.state();
+        if state.agent.lock_safe().tasks.contains_key(task_id) {
+            return Ok(());
+        }
+        let meta = state.read_db(|db| {
+            db.list_chat_meta()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.task_id == task_id)
+        });
+        let Some(m) = meta else {
+            let cli = state
+                .read_db(|db| db.get_external_agent_session(task_id))
+                .ok()
+                .flatten();
+            return Err(match cli {
+                Some(row) => format!(
+                    "{} is a {} chat the user started; you can `read_chat` it, but only the user \
+                     continues it, from its chat row in {}.",
+                    task_id,
+                    row.agent,
+                    project_name(state, &row.project_id)
+                ),
+                None => format!(
+                    "no task \"{}\" (find it with `list_tasks` or `search_chats`).",
+                    task_id
+                ),
+            });
+        };
+        if m.project_archived {
+            return Err(format!(
+                "chat {} is in \"{}\", which was removed from the workspace. `add_project` its \
+                 folder to bring it back, then try again.",
+                task_id, m.project_name
+            ));
+        }
+        crate::host_ops::tasks::list_tasks(state, Some(&m.project_id))?;
+        if state.agent.lock_safe().tasks.contains_key(task_id) {
+            Ok(())
+        } else {
+            Err(format!(
+                "chat {} could not be loaded from project \"{}\".",
+                task_id, m.project_name
+            ))
         }
     }
 
@@ -2013,6 +2069,7 @@ impl<H: HubHost> HubAgents for SharedHubAgents<H> {
         if let Some(c) = cli_children().lock_safe().get(task_id).cloned() {
             return Ok(self.check_cli(task_id, &c));
         }
+        self.ensure_chat_loaded(task_id)?;
         let info = state
             .agent
             .lock_safe()
@@ -2044,11 +2101,28 @@ impl<H: HubHost> HubAgents for SharedHubAgents<H> {
         })
     }
 
+    fn search_chats(
+        &self,
+        req: &rustic_agent::ChatSearchRequest,
+    ) -> Result<Vec<rustic_agent::ChatSearchHit>, String> {
+        let dir = crate::external_agents::hooks::activity_dir(&self.host.data_dir());
+        super::chat_search::search_chats(self.host.state(), &dir, req)
+    }
+
+    fn read_chat(
+        &self,
+        req: &rustic_agent::ReadChatRequest,
+    ) -> Result<rustic_agent::ChatTranscriptPage, String> {
+        let dir = crate::external_agents::hooks::activity_dir(&self.host.data_dir());
+        super::chat_search::read_chat(self.host.state(), &dir, req)
+    }
+
     fn message_task(&self, hub_task_id: &str, task_id: &str, body: &str) -> Result<(), String> {
         let state = self.host.state();
         if let Some(c) = cli_children().lock_safe().get(task_id).cloned() {
             return self.message_cli(hub_task_id, task_id, &c, body);
         }
+        self.ensure_chat_loaded(task_id)?;
         let known = state.agent.lock_safe().tasks.contains_key(task_id);
         if !known {
             return Err(format!(
@@ -2197,6 +2271,246 @@ mod tests {
                 content: vec![ContentBlock::Text { text: r.into() }],
             });
         }
+    }
+
+    /// Insert a stored chat (not loaded in memory) with one user and one agent message.
+    fn stored_chat(
+        host: &TestHost,
+        id: &str,
+        project_id: &str,
+        title: &str,
+        user: &str,
+        reply: &str,
+    ) {
+        let db = host.state.db.lock_safe();
+        db.insert_task(&rustic_db::TaskRow {
+            id: id.into(),
+            project_id: project_id.into(),
+            title: title.into(),
+            status: "Completed".into(),
+            provider_type: "Claude".into(),
+            model: "m".into(),
+            created_at: "2026-12-01 00:00:00".into(),
+            updated_at: "2026-12-01 00:00:00".into(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            estimated_cost_usd: 0.0,
+            turn_count: 0,
+            harness_session_id: None,
+            cost_json: None,
+            thinking_tier: None,
+            pinned: false,
+            goal: None,
+            goal_turns: 0,
+            goal_status: None,
+            goal_reason: None,
+            origin_task_id: None,
+        })
+        .unwrap();
+        for (n, (role, text)) in [("user", user), ("assistant", reply)].iter().enumerate() {
+            db.insert_message(&rustic_db::MessageRow {
+                id: format!("{id}-{n}"),
+                task_id: id.into(),
+                role: role.to_string(),
+                content_json: serde_json::json!([{ "type": "text", "text": text }]).to_string(),
+                created_at: format!("2026-12-0{} 09:00:00", n + 1),
+                sort_order: n as i64,
+                turn_usage_json: None,
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn search_finds_chats_everywhere_and_message_task_reaches_found_chats() {
+        let (host, project) = host_with_project();
+        {
+            let db = host.state.db.lock_safe();
+            for (id, name, root) in [
+                (
+                    project.id.as_str(),
+                    project.name.as_str(),
+                    "/tmp/hub-broker-proj",
+                ),
+                ("gone", "Legacy", "/tmp/legacy"),
+            ] {
+                db.insert_project(&rustic_db::ProjectRow {
+                    id: id.into(),
+                    name: name.into(),
+                    root_path: root.into(),
+                    created_at: "2026-01-01 00:00:00".into(),
+                    settings_json: None,
+                    sort_order: 0,
+                })
+                .unwrap();
+            }
+            db.set_project_archived("gone", true).unwrap();
+        }
+        stored_chat(
+            &host,
+            "c-login",
+            &project.id,
+            "Auth fixes",
+            "the login redirect loops on Safari",
+            "Fixed the login redirect in auth.rs.",
+        );
+        stored_chat(
+            &host,
+            "c-other",
+            &project.id,
+            "Header tweaks",
+            "make the header sticky",
+            "Done.",
+        );
+        stored_chat(
+            &host,
+            "c-old",
+            "gone",
+            "Old login work",
+            "login page copy",
+            "Updated.",
+        );
+        stored_chat(
+            &host,
+            "hub-me",
+            &project.id,
+            "me",
+            "login redirect",
+            "searching",
+        );
+        host.state
+            .db
+            .lock_safe()
+            .upsert_subagent_spawn(
+                "c-other",
+                "sa1",
+                "m",
+                "Audit the Safari redirect handling",
+                "auditor",
+            )
+            .unwrap();
+        let dir = crate::external_agents::hooks::activity_dir(&host.data_dir());
+        let cli_id = format!("cli-{}", uuid::Uuid::new_v4().simple());
+        host.state
+            .db
+            .lock_safe()
+            .create_external_agent_session(
+                &cli_id,
+                &project.id,
+                "codex",
+                &format!("k-{cli_id}"),
+                "/tmp",
+            )
+            .unwrap();
+        for (kind, text) in [
+            (
+                crate::external_agents::activity::ActivityKind::Prompt,
+                "why does the safari redirect loop?",
+            ),
+            (
+                crate::external_agents::activity::ActivityKind::Stop,
+                "A stale cookie.",
+            ),
+        ] {
+            crate::external_agents::activity::append(
+                &dir,
+                &cli_id,
+                &crate::external_agents::activity::ActivityEvent {
+                    ts: 1_765_000_000_000,
+                    kind,
+                    tool: None,
+                    call_id: None,
+                    phase: None,
+                    text: Some(text.into()),
+                    paths: Vec::new(),
+                    error: false,
+                },
+            )
+            .unwrap();
+        }
+        let hub = SharedHubAgents::new(host.clone());
+
+        let hits = hub
+            .search_chats(&rustic_agent::ChatSearchRequest {
+                hub_task_id: "hub-me".into(),
+                query: "the chat about the Safari login redirect".into(),
+                project: None,
+                limit: 10,
+            })
+            .unwrap();
+        let ids: Vec<(String, Option<String>)> = hits
+            .iter()
+            .map(|h| (h.chat_id.clone(), h.subagent_id.clone()))
+            .collect();
+        assert_eq!(
+            hits[0].chat_id, "c-login",
+            "all three terms rank first: {ids:?}"
+        );
+        assert!(hits[0]
+            .snippets
+            .iter()
+            .any(|s| s.starts_with("user:") && s.contains("Safari")));
+        assert!(
+            ids.contains(&(cli_id.clone(), None)),
+            "CLI chat found: {ids:?}"
+        );
+        assert!(
+            ids.contains(&("c-other".into(), Some("sa1".into()))),
+            "sub-agent found: {ids:?}"
+        );
+        let old = hits
+            .iter()
+            .find(|h| h.chat_id == "c-old")
+            .expect("removed project searched");
+        assert!(old.project_archived);
+        assert!(
+            !ids.iter().any(|(id, _)| id == "hub-me"),
+            "own chat excluded"
+        );
+
+        let page = hub
+            .read_chat(&rustic_agent::ReadChatRequest {
+                chat_id: "c-login".into(),
+                subagent_id: None,
+                offset: None,
+                limit: 30,
+                query: Some("auth.rs".into()),
+            })
+            .unwrap();
+        assert_eq!((page.total, page.matches.clone()), (2, vec![1]));
+        assert_eq!(page.entries[1].role, "assistant");
+        let cli_page = hub
+            .read_chat(&rustic_agent::ReadChatRequest {
+                chat_id: cli_id.clone(),
+                subagent_id: None,
+                offset: None,
+                limit: 30,
+                query: None,
+            })
+            .unwrap();
+        assert_eq!(cli_page.entries.len(), 2);
+        assert_eq!(cli_page.entries[1].text, "A stale cookie.");
+        let sub = hub
+            .read_chat(&rustic_agent::ReadChatRequest {
+                chat_id: "c-other".into(),
+                subagent_id: Some("sa1".into()),
+                offset: None,
+                limit: 30,
+                query: None,
+            })
+            .unwrap();
+        assert_eq!(sub.entries[0].role, "brief");
+
+        assert!(!host.state.agent.lock_safe().tasks.contains_key("c-login"));
+        hub.message_task("hub-me", "c-login", "please also cover Firefox")
+            .unwrap();
+        assert_eq!(host.delivered.lock_safe().last().unwrap().0, "c-login");
+        let e = hub.message_task("hub-me", "c-old", "x").unwrap_err();
+        assert!(e.contains("removed from the workspace"), "{e}");
+        let e = hub.message_task("hub-me", &cli_id, "x").unwrap_err();
+        assert!(e.contains("the user started"), "{e}");
+        crate::external_agents::activity::remove(&dir, &cli_id);
     }
 
     #[test]

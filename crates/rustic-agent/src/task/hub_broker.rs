@@ -63,6 +63,82 @@ pub struct HubTaskDetail {
     pub todos: Vec<super::TodoItem>,
 }
 
+/// Arguments of `search_chats`.
+#[derive(Debug, Clone)]
+pub struct ChatSearchRequest {
+    /// The hub task searching; its own chat is never a result.
+    pub hub_task_id: String,
+    /// Search terms; `"quoted phrases"` stay together.
+    pub query: String,
+    /// Restrict to one project (id or name, removed projects included).
+    pub project: Option<String>,
+    pub limit: usize,
+}
+
+/// One chat (or sub-agent of a chat) found by `search_chats`.
+#[derive(Debug, Clone)]
+pub struct ChatSearchHit {
+    /// Rustic task id or CLI chat id: what `read_chat` / `message_task` take.
+    pub chat_id: String,
+    /// Set when the hit is one of the chat's sub-agents.
+    pub subagent_id: Option<String>,
+    /// "rustic" | "claude" | "codex" | "agy" | "subagent".
+    pub kind: String,
+    pub title: String,
+    pub project_name: String,
+    /// The project was removed from the workspace (its chats are kept).
+    pub project_archived: bool,
+    pub status: String,
+    pub updated_at: String,
+    /// Which query terms matched (title, project name or text).
+    pub matched_terms: Vec<String>,
+    /// Matching messages in total.
+    pub hits: usize,
+    /// Short excerpts around matches, prefixed with who said it.
+    pub snippets: Vec<String>,
+    /// The hub task that started this chat, when one did.
+    pub origin_task_id: Option<String>,
+}
+
+/// Arguments of `read_chat`.
+#[derive(Debug, Clone)]
+pub struct ReadChatRequest {
+    pub chat_id: String,
+    pub subagent_id: Option<String>,
+    /// First entry to show (0-based). Ignored when `query` finds a match.
+    pub offset: Option<usize>,
+    pub limit: usize,
+    /// Centre the page on the first entry matching these terms.
+    pub query: Option<String>,
+}
+
+/// One entry of a chat transcript as `read_chat` shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatEntry {
+    pub index: usize,
+    /// "user" | "assistant" | "tool" | "subagent" ...
+    pub role: String,
+    pub at: Option<String>,
+    pub text: String,
+}
+
+/// A page of a chat transcript.
+#[derive(Debug, Clone)]
+pub struct ChatTranscriptPage {
+    pub chat_id: String,
+    pub subagent_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub project_name: String,
+    pub project_archived: bool,
+    pub status: String,
+    /// Entries in the whole transcript.
+    pub total: usize,
+    pub entries: Vec<ChatEntry>,
+    /// Indexes of every entry matching the request's `query`.
+    pub matches: Vec<usize>,
+}
+
 /// Arguments of `spawn_task`, already validated for emptiness.
 #[derive(Debug, Clone)]
 pub struct SpawnTaskRequest {
@@ -154,6 +230,63 @@ pub trait HubAgents: Send + Sync {
 
     /// Stop a running task. Its conversation is kept.
     fn stop_task(&self, task_id: &str) -> Result<(), String>;
+
+    /// Find chats in every project (removed ones included), CLI chats and
+    /// sub-agents whose title or messages match the query, best first.
+    fn search_chats(&self, req: &ChatSearchRequest) -> Result<Vec<ChatSearchHit>, String> {
+        let _ = req;
+        Err("chat search is not available here".into())
+    }
+
+    /// A read-only page of one chat's (or sub-agent's) transcript.
+    fn read_chat(&self, req: &ReadChatRequest) -> Result<ChatTranscriptPage, String> {
+        let _ = req;
+        Err("reading chats is not available here".into())
+    }
+}
+
+/// Most terms one search uses; the rest of a long query is ignored.
+pub const MAX_SEARCH_TERMS: usize = 8;
+
+/// Lowercased search terms from `query`: `"quoted phrases"` stay whole, and
+/// single words shorter than 3 characters or common filler words are dropped
+/// unless nothing else is left.
+pub fn parse_search_terms(query: &str) -> Vec<String> {
+    const FILLER: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "chat", "chats", "where", "what", "was",
+        "were", "about", "from", "into", "when", "which", "who", "how", "are", "you", "our", "had",
+        "has", "have", "did", "does", "talked", "talking", "said", "one", "some",
+    ];
+    let mut phrases: Vec<String> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    for (i, part) in query.split('"').enumerate() {
+        let part = part.trim().to_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        if i % 2 == 1 {
+            phrases.push(part);
+        } else {
+            words.extend(part.split_whitespace().map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric() && !"_-./#".contains(c))
+                    .to_string()
+            }));
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    let all_words = words.clone();
+    words.retain(|w| w.chars().count() >= 3 && !FILLER.contains(&w.as_str()));
+    if phrases.is_empty() && words.is_empty() {
+        words = all_words;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for t in phrases.into_iter().chain(words) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out.truncate(MAX_SEARCH_TERMS);
+    out
 }
 
 /// Render the body a child task receives from its hub.
@@ -177,6 +310,16 @@ pub fn hub_status_is_active(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_terms_keep_phrases_and_drop_filler() {
+        assert_eq!(
+            parse_search_terms("the chat where we fixed the \"Login Bug\" in auth.rs"),
+            vec!["login bug", "fixed", "auth.rs"]
+        );
+        assert_eq!(parse_search_terms("  ui  "), vec!["ui"]);
+        assert!(parse_search_terms("  \"\" ").is_empty());
+    }
 
     #[test]
     fn manager_message_carries_prefix_origin_and_body() {

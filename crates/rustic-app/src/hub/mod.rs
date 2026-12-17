@@ -7,6 +7,7 @@
 //! tasks inside them.
 
 pub mod broker;
+pub mod chat_search;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

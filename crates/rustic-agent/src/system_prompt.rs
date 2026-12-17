@@ -502,6 +502,10 @@ task's progress, `message_task` to correct it or hand it follow-up work, `stop_t
 of your children running at once is capped by a user setting (4 by default).\n\
 - **Don't duplicate work.** Before spawning or editing in a project, `list_tasks` with that project to see \
 whether the user already has a task running there; if so, message it or wait rather than competing.\n\
+- **Find the chat the user means.** When the user refers to an earlier conversation (\"the chat where we \
+fixed the login bug\", \"what did Codex say about the migration\"), `search_chats` with distinctive keywords \
+from their words, then `read_chat` (with `query`) to confirm it is the right one before acting on it. If \
+several chats fit, show the candidates and ask. `message_task` continues a Rustic chat you found.\n\
 - When a child asks the user something, tell the user which task is waiting and where; you cannot answer \
 its question card for them.\n\
 - Report back with a short per-project summary of what each child did and anything that needs the user.\n\

@@ -5,7 +5,10 @@
 //! carries a `hub_agents` broker, which hosts set only for hub tasks.
 
 use crate::provider::ToolDef;
-use crate::task::hub_broker::{HubProject, HubTask, SpawnTaskRequest};
+use crate::task::hub_broker::{
+    ChatSearchHit, ChatSearchRequest, ChatTranscriptPage, HubProject, HubTask, ReadChatRequest,
+    SpawnTaskRequest,
+};
 use crate::task::permissions::PermissionLevel;
 use crate::tools::{ToolContext, ToolOutput};
 use anyhow::Result;
@@ -21,6 +24,8 @@ pub const HUB_TOOL_NAMES: &[&str] = &[
     "spawn_task",
     "list_tasks",
     "check_task",
+    "search_chats",
+    "read_chat",
     "message_task",
     "stop_task",
 ];
@@ -177,9 +182,53 @@ pub fn definitions() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "search_chats".into(),
+            description: "Find the chat the user is talking about. Searches every chat in every \
+                          project, including projects removed from the workspace, Claude Code / \
+                          Codex / Antigravity chats and sub-agents: chat titles, project names and \
+                          the text of what the user and the agent wrote (not tool output). Returns \
+                          the best matches first with excerpts. Pass a few distinctive keywords \
+                          from what the user said (names, file names, error text, features); put \
+                          exact phrases in \"double quotes\". If nothing fits, try other words or \
+                          ask the user. Then use `read_chat` to read a match, and confirm with the \
+                          user when more than one chat fits."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords; \"quoted phrases\" match exactly." },
+                    "project": { "type": "string", "description": "Only this project (id or name). Optional." },
+                    "limit": { "type": "integer", "description": "Most results (default 8, max 20)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDef {
+            name: "read_chat".into(),
+            description: "Read a chat's transcript (read-only), a page of entries at a time: what \
+                          the user asked, the agent's replies and the tools it ran. Works on any \
+                          chat id from `search_chats` / `list_tasks`, including CLI chats, chats in \
+                          removed projects and, with `subagent_id`, a sub-agent's prompt and \
+                          output. With `query`, the page centres on the first matching entry and \
+                          lists where the other matches are; otherwise use `offset` to page."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "chat_id": { "type": "string" },
+                    "subagent_id": { "type": "string", "description": "Read this sub-agent of the chat. Optional." },
+                    "query": { "type": "string", "description": "Jump to entries matching these keywords. Optional." },
+                    "offset": { "type": "integer", "description": "First entry to show, 0-based (default: the last page)." },
+                    "limit": { "type": "integer", "description": "Entries per page (default 30, max 80)." }
+                },
+                "required": ["chat_id"]
+            }),
+        },
+        ToolDef {
             name: "message_task".into(),
             description: "Send a message to a task: a correction, a follow-up job, or an answer \
-                          to what it asked. A running task is interrupted (its in-flight reply is \
+                          to what it asked. Any Rustic chat works, including one the user started \
+                          that you found with `search_chats`. A running task is interrupted (its in-flight reply is \
                           cancelled, its history kept) and acts on the message next; an idle task \
                           starts a new turn. Send one clear, complete message. With \
                           `subagent_id`, the message goes to that sub-agent of the task instead \
@@ -512,6 +561,50 @@ pub async fn execute(name: &str, params: Value, context: &ToolContext) -> Result
                 Err(e) => err(e),
             }
         }
+        "search_chats" => {
+            let Some(query) = arg(&params, "query") else {
+                return Ok(err("`query` is required."));
+            };
+            if crate::task::hub_broker::parse_search_terms(query).is_empty() {
+                return Ok(err("`query` has no usable keywords."));
+            }
+            let limit = params["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+            let req = ChatSearchRequest {
+                hub_task_id: context.task_id.clone(),
+                query: query.to_string(),
+                project: arg(&params, "project").map(str::to_string),
+                limit,
+            };
+            let searcher = hub.clone();
+            let found = tokio::task::spawn_blocking(move || searcher.search_chats(&req))
+                .await
+                .unwrap_or_else(|e| Err(format!("chat search stopped: {e}")));
+            match found {
+                Ok(hits) => ok(render_chat_hits(query, &hits)),
+                Err(e) => err(e),
+            }
+        }
+        "read_chat" => {
+            let Some(chat_id) = arg(&params, "chat_id") else {
+                return Ok(err("`chat_id` is required."));
+            };
+            let req = ReadChatRequest {
+                chat_id: chat_id.to_string(),
+                subagent_id: arg(&params, "subagent_id").map(str::to_string),
+                offset: params["offset"].as_u64().map(|n| n as usize),
+                limit: params["limit"].as_u64().unwrap_or(30).clamp(1, 80) as usize,
+                query: arg(&params, "query").map(str::to_string),
+            };
+            let reader = hub.clone();
+            let query = req.query.clone();
+            let page = tokio::task::spawn_blocking(move || reader.read_chat(&req))
+                .await
+                .unwrap_or_else(|e| Err(format!("reading the chat stopped: {e}")));
+            match page {
+                Ok(page) => ok(render_chat_page(&page, query.as_deref())),
+                Err(e) => err(e),
+            }
+        }
         "message_task" => {
             let (Some(task_id), Some(message)) = (arg(&params, "task_id"), arg(&params, "message"))
             else {
@@ -693,6 +786,141 @@ fn render_tasks(tasks: &[HubTask]) -> String {
     s
 }
 
+/// What to do next with a chat of `kind`, shown under each hit.
+fn chat_next_step(kind: &str, archived: bool) -> &'static str {
+    match (kind, archived) {
+        (_, true) => "its project was removed from the workspace: read it, or `add_project` the folder before continuing it",
+        ("rustic", _) => "`read_chat` to read it, `message_task` to continue it",
+        ("subagent", _) => "`read_chat` with this subagent_id to read it",
+        _ => "`read_chat` to read it; the user continues CLI chats from their chat row",
+    }
+}
+
+/// `search_chats` result rendering.
+fn render_chat_hits(query: &str, hits: &[ChatSearchHit]) -> String {
+    if hits.is_empty() {
+        return format!(
+            "No chats match \"{}\". Try other or fewer keywords (names, file names, error text), \
+             or ask the user for a detail from that chat.",
+            query
+        );
+    }
+    let mut s = format!("{} chat(s) match \"{}\", best first:\n", hits.len(), query);
+    for (i, h) in hits.iter().enumerate() {
+        let what = match (&h.subagent_id, h.kind.as_str()) {
+            (Some(sub), _) => format!(
+                "sub-agent \"{}\" — chat_id {}, subagent_id {}",
+                h.title, h.chat_id, sub
+            ),
+            (None, "rustic") => format!("\"{}\" — chat_id {}", h.title, h.chat_id),
+            (None, k) => format!("\"{}\" [{}] — chat_id {}", h.title, k, h.chat_id),
+        };
+        let project = if h.project_archived {
+            format!(" — in {} (removed project)", h.project_name)
+        } else {
+            format!(" — in {}", h.project_name)
+        };
+        s.push_str(&format!(
+            "\n{}. {}{} — {} — last active {}",
+            i + 1,
+            what,
+            project,
+            h.status,
+            h.updated_at
+        ));
+        if h.origin_task_id.is_some() {
+            s.push_str(" — started by an all-projects chat");
+        }
+        s.push_str(&format!(
+            "\n   matched: {} ({} message(s))",
+            h.matched_terms.join(", "),
+            h.hits
+        ));
+        for snip in &h.snippets {
+            s.push_str(&format!("\n   > {}", snip));
+        }
+        s.push_str(&format!(
+            "\n   next: {}",
+            chat_next_step(&h.kind, h.project_archived)
+        ));
+    }
+    s
+}
+
+/// `read_chat` page rendering.
+fn render_chat_page(p: &ChatTranscriptPage, query: Option<&str>) -> String {
+    let who = match &p.subagent_id {
+        Some(sub) => format!("sub-agent {} of chat {}", sub, p.chat_id),
+        None if p.kind == "rustic" => format!("chat {}", p.chat_id),
+        None => format!("{} chat {}", p.kind, p.chat_id),
+    };
+    let mut s = format!(
+        "{} — \"{}\" in {}{} — {}",
+        who,
+        p.title,
+        p.project_name,
+        if p.project_archived {
+            " (removed project)"
+        } else {
+            ""
+        },
+        p.status
+    );
+    if p.total == 0 {
+        s.push_str("\n(no messages)");
+        return s;
+    }
+    let (first, last) = match (p.entries.first(), p.entries.last()) {
+        (Some(a), Some(b)) => (a.index, b.index),
+        _ => (0, 0),
+    };
+    s.push_str(&format!(
+        "\nentries {}-{} of {} (0-based)",
+        first, last, p.total
+    ));
+    if let Some(q) = query {
+        if p.matches.is_empty() {
+            s.push_str(&format!(
+                "\nno entry matches \"{}\"; showing the last page instead",
+                q
+            ));
+        } else {
+            let shown: Vec<String> = p.matches.iter().take(40).map(|i| i.to_string()).collect();
+            s.push_str(&format!(
+                "\nentries matching \"{}\": {}{}",
+                q,
+                shown.join(", "),
+                if p.matches.len() > 40 { ", …" } else { "" }
+            ));
+        }
+    }
+    for e in &p.entries {
+        let mark = if p.matches.contains(&e.index) {
+            "*"
+        } else {
+            " "
+        };
+        let at =
+            e.at.as_deref()
+                .map(|a| format!(" {}", a))
+                .unwrap_or_default();
+        s.push_str(&format!(
+            "\n\n{}[{}] {}{}:\n{}",
+            mark, e.index, e.role, at, e.text
+        ));
+    }
+    if last + 1 < p.total {
+        s.push_str(&format!("\n\n(more: `read_chat` with offset {})", last + 1));
+    }
+    if first > 0 {
+        s.push_str(&format!(
+            "\n(earlier: offset {})",
+            first.saturating_sub(p.entries.len())
+        ));
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,6 +1019,49 @@ mod tests {
         fn stop_task(&self, _: &str) -> Result<(), String> {
             Ok(())
         }
+        fn search_chats(&self, req: &ChatSearchRequest) -> Result<Vec<ChatSearchHit>, String> {
+            if req.query.contains("nothing") {
+                return Ok(Vec::new());
+            }
+            Ok(vec![ChatSearchHit {
+                chat_id: "c1".into(),
+                subagent_id: None,
+                kind: "rustic".into(),
+                title: "Auth fixes".into(),
+                project_name: "Proj".into(),
+                project_archived: true,
+                status: "completed".into(),
+                updated_at: "2026-12-02 09:00:00".into(),
+                matched_terms: vec!["login".into()],
+                hits: 2,
+                snippets: vec!["user: the login loops".into()],
+                origin_task_id: None,
+            }])
+        }
+        fn read_chat(&self, req: &ReadChatRequest) -> Result<ChatTranscriptPage, String> {
+            let entries = (0..50)
+                .map(|i| crate::task::hub_broker::ChatEntry {
+                    index: i,
+                    role: "user".into(),
+                    at: None,
+                    text: format!("entry {i}"),
+                })
+                .skip(req.offset.unwrap_or(10))
+                .take(req.limit)
+                .collect();
+            Ok(ChatTranscriptPage {
+                chat_id: req.chat_id.clone(),
+                subagent_id: None,
+                kind: "rustic".into(),
+                title: "Auth fixes".into(),
+                project_name: "Proj".into(),
+                project_archived: false,
+                status: "completed".into(),
+                total: 50,
+                entries,
+                matches: vec![12],
+            })
+        }
     }
 
     fn ctx(fake: Option<Arc<Fake>>) -> ToolContext {
@@ -799,6 +1070,42 @@ mod tests {
         c.task_id = "hub".into();
         c.hub_agents = fake.map(|f| f as Arc<dyn HubAgents>);
         c
+    }
+
+    #[tokio::test]
+    async fn chat_search_and_read_render_next_steps_and_paging() {
+        let c = ctx(Some(Arc::default()));
+        let out = execute("search_chats", json!({ "query": "login loop" }), &c)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("chat_id c1"));
+        assert!(out.content.contains("(removed project)"));
+        assert!(out.content.contains("> user: the login loops"));
+        assert!(out.content.contains("`add_project`"), "{}", out.content);
+        let none = execute("search_chats", json!({ "query": "nothing here" }), &c)
+            .await
+            .unwrap();
+        assert!(none.content.starts_with("No chats match"));
+        let bad = execute("search_chats", json!({ "query": "  " }), &c)
+            .await
+            .unwrap();
+        assert!(bad.is_error);
+
+        let page = execute(
+            "read_chat",
+            json!({ "chat_id": "c1", "query": "entry 12", "limit": 5 }),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            page.content.contains("entries 10-14 of 50"),
+            "{}",
+            page.content
+        );
+        assert!(page.content.contains("*[12] user"));
+        assert!(page.content.contains("offset 15"));
     }
 
     #[tokio::test]

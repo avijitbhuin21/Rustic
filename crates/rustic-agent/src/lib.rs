@@ -69,8 +69,10 @@ pub use task::cost::{
 pub use task::executor::TaskExecutor;
 pub use task::file_lock::FileLockRegistry;
 pub use task::hub_broker::{
-    format_manager_message, hub_status_is_active, HubAgents, HubProject, HubTask, HubTaskDetail,
-    HubWriteTarget, SpawnTaskRequest, HUB_CHILD_UPDATE_PREFIX, MANAGER_MESSAGE_PREFIX,
+    format_manager_message, hub_status_is_active, parse_search_terms, ChatEntry, ChatSearchHit,
+    ChatSearchRequest, ChatTranscriptPage, HubAgents, HubProject, HubTask, HubTaskDetail,
+    HubWriteTarget, ReadChatRequest, SpawnTaskRequest, HUB_CHILD_UPDATE_PREFIX,
+    MANAGER_MESSAGE_PREFIX,
 };
 pub use task::peer_broker::{
     format_peer_message, parse_peer_message_origin, peer_info_from_history, peer_status_is_active,

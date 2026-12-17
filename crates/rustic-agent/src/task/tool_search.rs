@@ -34,6 +34,8 @@ pub const ALWAYS_ON: &[&str] = &[
     "spawn_task",
     "list_tasks",
     "check_task",
+    "search_chats",
+    "read_chat",
     "message_task",
     "stop_task",
 ];

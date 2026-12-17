@@ -673,6 +673,8 @@ impl BuiltinTools {
                 | "spawn_task"
                 | "list_tasks"
                 | "check_task"
+                | "search_chats"
+                | "read_chat"
                 | "message_task"
                 | "stop_task"
         )
@@ -711,6 +713,8 @@ impl BuiltinTools {
                 | "list_projects"
                 | "list_tasks"
                 | "check_task"
+                | "search_chats"
+                | "read_chat"
                 | "list_themes"
                 | "read_theme"
         )
