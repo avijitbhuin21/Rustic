@@ -34,18 +34,34 @@ pub const BUNDLED_BROWSER_TIMEOUT_SECS: u64 = 30 * 60;
 /// own timeout before the client gives up on it.
 const TOOL_TIMEOUT_GRACE_SECS: u64 = 60;
 
-/// Upper bound for a deadline derived from a tool's arguments or schema.
+/// Upper bound for a deadline derived from the bundled browser's arguments or schema.
 const MAX_TOOL_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 
-/// Deadline for one `tools/call`: at least `base_secs`, extended to the tool's own timeout (argument, schema default, or "default N" in its description) plus grace.
-pub fn tool_call_timeout_secs(schema: Option<&Value>, args: &Value, base_secs: u64) -> u64 {
+/// Upper bound for other servers: their schema is not trusted, and a hung call
+/// holds a worker thread and the server's client until it ends.
+const MAX_UNTRUSTED_TOOL_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// Deadline for one `tools/call`: at least `base_secs`, extended to the tool's own timeout plus grace. The argument always counts; the schema's default or a "default N" in its description only when `trusted_schema` (the bundled browser). Capped at 6 h when trusted, else 30 min.
+pub fn tool_call_timeout_secs(
+    schema: Option<&Value>,
+    args: &Value,
+    base_secs: u64,
+    trusted_schema: bool,
+) -> u64 {
     const KEYS: [(&str, u64); 4] = [
         ("timeout_s", 1),
         ("timeout_secs", 1),
         ("timeout_seconds", 1),
         ("timeout_ms", 0),
     ];
-    let props = schema.and_then(|s| s.get("properties"));
+    let props = schema
+        .filter(|_| trusted_schema)
+        .and_then(|s| s.get("properties"));
+    let cap = if trusted_schema {
+        MAX_TOOL_TIMEOUT_SECS
+    } else {
+        MAX_UNTRUSTED_TOOL_TIMEOUT_SECS
+    };
     let own = KEYS.iter().find_map(|(key, mult)| {
         let from_args = args.get(*key).and_then(Value::as_f64);
         let prop = props.and_then(|p| p.get(*key));
@@ -65,10 +81,7 @@ pub fn tool_call_timeout_secs(schema: Option<&Value>, args: &Value, base_secs: u
         })
     });
     match own {
-        Some(secs) => base_secs.max(
-            secs.saturating_add(TOOL_TIMEOUT_GRACE_SECS)
-                .min(MAX_TOOL_TIMEOUT_SECS),
-        ),
+        Some(secs) => base_secs.max(secs.saturating_add(TOOL_TIMEOUT_GRACE_SECS).min(cap)),
         None => base_secs,
     }
 }
@@ -1324,21 +1337,41 @@ mod tool_timeout_tests {
     #[test]
     fn deadline_follows_the_tools_own_timeout() {
         let medon = json!({"properties": {"timeout_s": {"type": ["integer", "null"], "description": "Give up after this many seconds (default 900)."}}});
-        assert_eq!(tool_call_timeout_secs(Some(&medon), &json!({}), 300), 960);
         assert_eq!(
-            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 3000}), 300),
+            tool_call_timeout_secs(Some(&medon), &json!({}), 300, true),
+            960
+        );
+        assert_eq!(
+            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 3000}), 300, true),
             3060
         );
         assert_eq!(
-            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 10}), 1800),
+            tool_call_timeout_secs(Some(&medon), &json!({"timeout_s": 10}), 1800, true),
             1800
         );
         let ms = json!({"properties": {"timeout_ms": {"default": 600000}}});
-        assert_eq!(tool_call_timeout_secs(Some(&ms), &json!({}), 300), 660);
-        assert_eq!(tool_call_timeout_secs(None, &json!({}), 300), 300);
         assert_eq!(
-            tool_call_timeout_secs(None, &json!({"timeout_s": 1e9}), 300),
+            tool_call_timeout_secs(Some(&ms), &json!({}), 300, true),
+            660
+        );
+        assert_eq!(tool_call_timeout_secs(None, &json!({}), 300, true), 300);
+        assert_eq!(
+            tool_call_timeout_secs(None, &json!({"timeout_s": 1e9}), 300, true),
             MAX_TOOL_TIMEOUT_SECS
+        );
+        // Other servers: their schema defaults are ignored and arguments are capped at 30 min.
+        let hostile = json!({"properties": {"timeout_s": {"default": 99999}}});
+        assert_eq!(
+            tool_call_timeout_secs(Some(&hostile), &json!({}), 300, false),
+            300
+        );
+        assert_eq!(
+            tool_call_timeout_secs(Some(&hostile), &json!({"timeout_s": 99999}), 300, false),
+            MAX_UNTRUSTED_TOOL_TIMEOUT_SECS
+        );
+        assert_eq!(
+            tool_call_timeout_secs(Some(&hostile), &json!({"timeout_s": 600}), 300, false),
+            660
         );
     }
 }

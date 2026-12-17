@@ -297,7 +297,16 @@ pub fn search_chats(
             });
         let title = cli_title(row);
         let title_terms = terms_in(&format!("{} {}", title, project_name), &terms);
-        let events = activity::read(activity_dir, &row.id, CLI_ACTIVITY_ROWS);
+        // A title hit needs the events for the status line; otherwise a log
+        // that mentions no term is skipped without parsing it.
+        let events = if title_terms.is_empty() {
+            match activity::read_if_mentions(activity_dir, &row.id, CLI_ACTIVITY_ROWS, &terms) {
+                Some(ev) => ev,
+                None => continue,
+            }
+        } else {
+            activity::read(activity_dir, &row.id, CLI_ACTIVITY_ROWS)
+        };
         let mut text_terms: Vec<String> = Vec::new();
         let mut hits = 0usize;
         let mut snippets: Vec<String> = Vec::new();
@@ -715,47 +724,36 @@ fn rustic_entries(state: &AppState, task_id: &str) -> Vec<ChatEntry> {
             message_entry(&r.role, &blocks, Some(r.created_at.clone()))
         })
         .collect();
-    let live: Option<Vec<(String, Vec<Value>)>> = {
+    // Only the messages the DB doesn't have yet (mid-turn) come from memory;
+    // clone just those under the agent lock and serialize them after it.
+    let tail: Vec<rustic_agent::Message> = {
         let agent = state.agent.lock_safe();
         agent
             .tasks
             .get(task_id)
             .filter(|t| t.messages.len() > rows.len())
-            .map(|t| {
-                t.messages
-                    .iter()
-                    .map(|m| {
-                        let role = if matches!(m.role, rustic_agent::Role::User) {
-                            "user"
-                        } else {
-                            "assistant"
-                        };
-                        (
-                            role.to_string(),
-                            serde_json::to_value(&m.content)
-                                .ok()
-                                .and_then(|v| v.as_array().cloned())
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect()
-            })
+            .map(|t| t.messages[rows.len()..].to_vec())
+            .unwrap_or_default()
     };
-    match live {
-        Some(msgs) => {
-            let times: HashMap<usize, String> = rows
-                .iter()
-                .map(|r| (r.sort_order as usize, r.created_at.clone()))
-                .collect();
-            out.extend(msgs.iter().enumerate().filter_map(|(i, (role, blocks))| {
-                message_entry(role, blocks, times.get(&i).cloned())
-            }));
-        }
-        None => out.extend(rows.iter().filter_map(|r| {
-            let blocks: Vec<Value> = serde_json::from_str(&r.content_json).unwrap_or_default();
-            message_entry(&r.role, &blocks, Some(r.created_at.clone()))
-        })),
-    }
+    out.extend(rows.iter().filter_map(|r| {
+        let blocks: Vec<Value> = serde_json::from_str(&r.content_json).unwrap_or_default();
+        message_entry(&r.role, &blocks, Some(r.created_at.clone()))
+    }));
+    out.extend(tail.iter().filter_map(|m| {
+        let role = if matches!(m.role, rustic_agent::Role::User) {
+            "user"
+        } else {
+            "assistant"
+        };
+        let blocks = serde_json::to_value(&m.content)
+            .ok()
+            .and_then(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
+            .unwrap_or_default();
+        message_entry(role, &blocks, None)
+    }));
     out
 }
 

@@ -14,6 +14,7 @@ export const CHANGELOG = [
       { tag: 'fixed', text: 'Built-in browser: after a reconnect, a chat keeps its own tabs (including temporary ones) instead of losing them. Claude Code and Codex sessions keep theirs across a resume too.' },
       { tag: 'fixed', text: 'Built-in browser: on a Mac with Rustic\'s data folder moved to another drive, browser data now follows it instead of filling the internal disk.' },
       { tag: 'fixed', text: 'Sends could stay on "Preparing" forever after launch when one MCP server never finished starting. MCP servers now start one at a time, and a turn waits at most 25 seconds for them; a slow server joins a later turn.' },
+      { tag: 'fixed', text: 'Built-in tools accept numbers sent as `660.0` or `"660"`, as some models do. `read_history` rejected them, so archived messages could not be read back.' },
     ],
   },
   {

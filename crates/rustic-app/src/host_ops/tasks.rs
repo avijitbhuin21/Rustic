@@ -49,22 +49,25 @@ pub fn list_tasks(state: &AppState, project_id: Option<&str>) -> Result<Vec<Task
         Ok(rows)
     })?;
 
-    // Persisted "Running"/"Waiting" rows are leftovers from a crashed session.
-    if rows
-        .iter()
-        .any(|r| r.status == "Running" || r.status == "Waiting")
-    {
+    // Persisted "Running"/"Waiting" rows are leftovers from a crashed session,
+    // unless the task is loaded in this process (then it may really be running).
+    let stale: Vec<&String> = {
+        let agent = state.agent.lock_safe();
+        rows.iter()
+            .filter(|r| r.status == "Running" || r.status == "Waiting")
+            .filter(|r| !agent.tasks.contains_key(&r.id))
+            .map(|r| &r.id)
+            .collect()
+    };
+    if !stale.is_empty() {
         let db = state.db.lock_safe();
-        for row in &rows {
-            if row.status == "Running" || row.status == "Waiting" {
-                tracing::warn!(
-                    target: "rustic::list_tasks",
-                    task = %row.id,
-                    db_status = %row.status,
-                    "found stale Running/Waiting task on startup — defensively marking Completed",
-                );
-                let _ = db.reset_stale_task_status(&row.id, "Completed");
-            }
+        for id in stale {
+            tracing::warn!(
+                target: "rustic::list_tasks",
+                task = %id,
+                "found stale Running/Waiting task — defensively marking Completed",
+            );
+            let _ = db.reset_stale_task_status(id, "Completed");
         }
     }
 

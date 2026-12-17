@@ -267,14 +267,41 @@ pub fn read(dir: &Path, row_id: &str, limit: usize) -> Vec<ActivityEvent> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
+    parse_newest(&body, limit)
+}
+
+/// Parse only the last `limit` lines of a log body, returned oldest first.
+fn parse_newest(body: &str, limit: usize) -> Vec<ActivityEvent> {
     let mut rows: Vec<ActivityEvent> = body
         .lines()
+        .rev()
         .filter_map(|l| serde_json::from_str(l).ok())
+        .take(limit)
         .collect();
-    if rows.len() > limit {
-        rows.drain(..rows.len() - limit);
-    }
+    rows.reverse();
     rows
+}
+
+/// Like [`read`], but returns `None` without parsing when the raw log contains
+/// none of `needles` (lowercase). Needles JSON would escape (`"`, `\`, control
+/// characters) can't be checked on the raw text, so they always parse.
+pub fn read_if_mentions(
+    dir: &Path,
+    row_id: &str,
+    limit: usize,
+    needles: &[String],
+) -> Option<Vec<ActivityEvent>> {
+    let body = std::fs::read_to_string(log_path(dir, row_id)?).ok()?;
+    let raw_checkable = needles
+        .iter()
+        .all(|n| !n.chars().any(|c| c == '"' || c == '\\' || c.is_control()));
+    if raw_checkable {
+        let lower = body.to_lowercase();
+        if !needles.iter().any(|n| lower.contains(n.as_str())) {
+            return None;
+        }
+    }
+    Some(parse_newest(&body, limit))
 }
 
 /// Delete a session's log.
@@ -288,6 +315,40 @@ pub fn remove(dir: &Path, row_id: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `read` keeps the newest rows in order; `read_if_mentions` skips logs without the term.
+    #[test]
+    fn newest_rows_and_mention_prefilter() {
+        let dir =
+            std::env::temp_dir().join(format!("rustic-act-{}", uuid::Uuid::new_v4().simple()));
+        for (i, text) in ["first Login", "second", "third"].iter().enumerate() {
+            append(
+                &dir,
+                "row-1",
+                &ActivityEvent {
+                    ts: i as u64,
+                    kind: ActivityKind::Prompt,
+                    tool: None,
+                    call_id: None,
+                    phase: None,
+                    text: Some(text.to_string()),
+                    paths: Vec::new(),
+                    error: false,
+                },
+            )
+            .unwrap();
+        }
+        let two = read(&dir, "row-1", 2);
+        let texts: Vec<_> = two.iter().map(|e| e.text.clone().unwrap()).collect();
+        assert_eq!(texts, vec!["second", "third"]);
+        assert!(read_if_mentions(&dir, "row-1", 10, &["login".into()]).is_some());
+        assert!(read_if_mentions(&dir, "row-1", 10, &["paypal".into()]).is_none());
+        assert!(
+            read_if_mentions(&dir, "row-1", 10, &["say \"hi\"".into()]).is_some(),
+            "escaped needles fall back to parsing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn claude_and_codex_tool_calls_become_start_and_end_rows() {

@@ -248,6 +248,10 @@ pub trait HubAgents: Send + Sync {
 /// Most terms one search uses; the rest of a long query is ignored.
 pub const MAX_SEARCH_TERMS: usize = 8;
 
+/// Characters of a query that are read, and longest single term kept.
+const MAX_QUERY_CHARS: usize = 500;
+const MAX_TERM_CHARS: usize = 120;
+
 /// Lowercased search terms from `query`: `"quoted phrases"` stay whole, and
 /// single words shorter than 3 characters or common filler words are dropped
 /// unless nothing else is left.
@@ -257,6 +261,7 @@ pub fn parse_search_terms(query: &str) -> Vec<String> {
         "were", "about", "from", "into", "when", "which", "who", "how", "are", "you", "our", "had",
         "has", "have", "did", "does", "talked", "talking", "said", "one", "some",
     ];
+    let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
     let mut phrases: Vec<String> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     for (i, part) in query.split('"').enumerate() {
@@ -281,6 +286,7 @@ pub fn parse_search_terms(query: &str) -> Vec<String> {
     }
     let mut out: Vec<String> = Vec::new();
     for t in phrases.into_iter().chain(words) {
+        let t: String = t.chars().take(MAX_TERM_CHARS).collect();
         if !out.contains(&t) {
             out.push(t);
         }
@@ -319,6 +325,8 @@ mod tests {
         );
         assert_eq!(parse_search_terms("  ui  "), vec!["ui"]);
         assert!(parse_search_terms("  \"\" ").is_empty());
+        let long = format!("\"{}\"", "a".repeat(5000));
+        assert_eq!(parse_search_terms(&long)[0].len(), MAX_TERM_CHARS);
     }
 
     #[test]

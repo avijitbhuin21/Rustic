@@ -240,31 +240,81 @@ fn parse_string_as(text: &str, types: &[&str]) -> Option<serde_json::Value> {
 /// array parameters, and strict MCP servers reject those outright.
 pub(crate) fn coerce_mcp_arguments(
     tool_name: &str,
-    mut arguments: serde_json::Value,
+    arguments: serde_json::Value,
     tool_defs: &[ToolDef],
 ) -> serde_json::Value {
-    let props = tool_defs
+    match tool_defs
         .iter()
         .find(|d| d.name == tool_name)
         .and_then(|d| d.parameters.get("properties"))
-        .and_then(|v| v.as_object());
-    let (Some(props), Some(args)) = (props, arguments.as_object_mut()) else {
+        .and_then(|v| v.as_object())
+    {
+        Some(props) => coerce_to_properties(arguments, props),
+        None => arguments,
+    }
+}
+
+/// Coerce top-level `arguments` to the types in a JSON-schema `properties` map:
+/// strings are parsed as the declared non-string type, and a whole float sent
+/// for an `integer` (`660.0`, as providers that carry numbers as doubles send
+/// it) becomes an integer.
+fn coerce_to_properties(
+    mut arguments: serde_json::Value,
+    props: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let Some(args) = arguments.as_object_mut() else {
         return arguments;
     };
     for (key, value) in args.iter_mut() {
-        let (Some(text), Some(schema)) = (value.as_str(), props.get(key)) else {
+        let Some(schema) = props.get(key) else {
             continue;
         };
         let types = schema_types(schema);
-        // No declared type, or strings are acceptable: the value is fine as sent.
-        if types.is_empty() || types.contains(&"string") {
+        if types.is_empty() {
             continue;
         }
-        if let Some(typed) = parse_string_as(text, &types) {
-            *value = typed;
+        if let Some(text) = value.as_str() {
+            // Strings are acceptable: the value is fine as sent.
+            if types.contains(&"string") {
+                continue;
+            }
+            if let Some(typed) = parse_string_as(text, &types) {
+                *value = typed;
+            }
+        } else if types.contains(&"integer") && !types.contains(&"number") {
+            if let Some(f) = value.as_f64().filter(|_| value.is_f64()) {
+                if f.fract() == 0.0 && f.abs() < 9.0e15 {
+                    *value = serde_json::Value::from(f as i64);
+                }
+            }
         }
     }
     arguments
+}
+
+/// Coerce a built-in tool's arguments to its own schema (tracker #56: models
+/// send `"660"` or `660.0` for integer parameters, which `as_i64` rejects).
+pub(crate) fn coerce_builtin_arguments(
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    static SCHEMAS: std::sync::OnceLock<
+        std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    > = std::sync::OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        BuiltinTools::new()
+            .definitions_for_host(&[], Some("fast"))
+            .into_iter()
+            .filter_map(|d| {
+                let props = d.parameters.get("properties")?.as_object()?.clone();
+                Some((d.name, props))
+            })
+            .collect()
+    });
+    match schemas.get(tool_name) {
+        Some(props) => coerce_to_properties(arguments, props),
+        None => arguments,
+    }
 }
 
 /// Decide whether a call to MCP tool `tool_name` may run. Tools their server
@@ -410,6 +460,7 @@ pub(crate) async fn call_mcp_tool(
         } else {
             crate::mcp::client::MCP_REQUEST_TIMEOUT_SECS
         },
+        is_bundled,
     );
     let outer_timeout_secs = request_timeout_secs
         + (MCP_CALL_TIMEOUT_SECS - crate::mcp::client::MCP_REQUEST_TIMEOUT_SECS);
@@ -449,12 +500,15 @@ pub(crate) async fn call_mcp_tool(
                     None => {
                         // Connect off the manager lock: spawning the bridge
                         // must never stall other tasks' tool calls.
+                        // Sub-agent ids are "<task>/<child>"; a child may run under a
+                        // project_root the model chose, so its uploads always ask.
+                        let upload_root = (!task_id.contains('/')).then_some(root.as_path());
                         let fresh = crate::mcp::client::McpClient::connect(
                             crate::mcp::task_session_config(
                                 &cfg,
                                 &label,
                                 &task_id,
-                                Some(&root),
+                                upload_root,
                                 full_auto,
                             ),
                         )?;
@@ -549,6 +603,9 @@ pub(crate) async fn call_mcp_tool(
     }
 }
 
+/// Most images one MCP result may attach; the rest are dropped with a note.
+const MAX_MCP_IMAGES: usize = 8;
+
 /// Turn an MCP `tools/call` result into tool output: text blocks become the
 /// text, image blocks become image attachments instead of base64 in the text
 /// (tracker #54), and the server's `isError` is kept. A result without a
@@ -580,7 +637,16 @@ pub(crate) fn mcp_result_to_output(val: &serde_json::Value) -> ToolOutput {
                 match decoded.and_then(|bytes| {
                     crate::tools::sniff_image_media_type(&bytes).map(|m| (m, bytes))
                 }) {
+                    Some(_) if attachments.len() >= MAX_MCP_IMAGES => {
+                        texts.push("[further image omitted]".into());
+                    }
                     Some((media_type, data)) => {
+                        // Same limits as other images sent to the provider.
+                        let (data, media_type) =
+                            match crate::media_store::normalize_for_providers(&data) {
+                                Some((small, mt)) => (small, mt),
+                                None => (data, media_type),
+                            };
                         attachments.push(crate::tools::ToolAttachment::Image {
                             media_type: media_type.to_string(),
                             data,
@@ -934,6 +1000,7 @@ impl TaskExecutor {
                 Err(e) => e.into_inner().dirty = true,
             }
         }
+        let input = coerce_builtin_arguments(name, input);
         if name == "web_search" && self.provider.name() == "FreeBuff" {
             return Ok(self.freebuff_web_search(&input).await);
         }
@@ -5585,6 +5652,32 @@ mod mcp_result_tests {
         assert_eq!(bad.content, "no such tab");
         let raw = mcp_result_to_output(&json!({"label": "x"}));
         assert_eq!(raw.content, r#"{"label":"x"}"#);
+    }
+}
+
+#[cfg(test)]
+mod builtin_coerce_tests {
+    use super::coerce_builtin_arguments;
+    use serde_json::json;
+
+    /// Tracker #56: read_history must accept 660, 660.0 and "660".
+    #[test]
+    fn integer_params_accept_floats_and_strings() {
+        for slot in [json!(660), json!(660.0), json!("660")] {
+            let out = coerce_builtin_arguments(
+                "read_history",
+                json!({ "generation": "1", "slot": slot }),
+            );
+            assert_eq!(out["generation"].as_i64(), Some(1), "{out}");
+            assert_eq!(out["slot"].as_i64(), Some(660), "{out}");
+        }
+        let frac = coerce_builtin_arguments("read_history", json!({ "slot": 6.5 }));
+        assert!(frac["slot"].as_i64().is_none(), "fractions are not rounded");
+        let path = coerce_builtin_arguments("read_file", json!({ "path": "42", "offset": 10.0 }));
+        assert_eq!(path["path"], "42", "string params stay strings");
+        assert_eq!(path["offset"].as_u64(), Some(10));
+        let unknown = coerce_builtin_arguments("no_such_tool", json!({ "x": "1" }));
+        assert_eq!(unknown["x"], "1");
     }
 }
 
