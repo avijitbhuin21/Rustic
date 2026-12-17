@@ -2,6 +2,21 @@
 // dialog auto-shows it once when the running app version matches.
 export const CHANGELOG = [
   {
+    version: '0.8.9',
+    date: 'December 2026',
+    entries: [
+      { tag: 'new', text: 'All projects: the hub can find the chat you mean. Say "the chat where we fixed the login bug" and it searches every project (including removed ones), Claude Code / Codex / Antigravity chats and sub-agents, reads the match to confirm it, and can continue it for you.' },
+      { tag: 'new', text: 'Built-in browser updated (Automedon 0.3.0). Google and other sign-in popups now work: they open as one popup linked to the page, so the sign-in completes. Agents can upload files to a page (files from the project folder go without asking), pick dropdown options by their label, type into search and autocomplete boxes, and click elements that only look clickable.' },
+      { tag: 'new', text: 'Built-in browser: an agent can ask for another chat\'s tab; you get an Allow / Deny popup. Cloudflare checks are detected and switch that tab to Chrome or hand it to you.' },
+      { tag: 'new', text: 'Built-in browser in Full auto: chats in Full auto no longer stop for the browser\'s own pay / delete / send / password confirmations. Other chats still ask. Uploads from outside the project, taking another chat\'s tab and CAPTCHAs still ask in every mode.' },
+      { tag: 'improved', text: 'Built-in browser: screenshots are sent to the model as real images, scaled down, instead of a long block of text, and an error the browser reports now shows as an error.' },
+      { tag: 'fixed', text: 'Built-in browser: `wait_for_user` no longer gives up after 5 minutes. Tools that say how long they wait are given that long, and a single slow call no longer drops the connection.' },
+      { tag: 'fixed', text: 'Built-in browser: after a reconnect, a chat keeps its own tabs (including temporary ones) instead of losing them. Claude Code and Codex sessions keep theirs across a resume too.' },
+      { tag: 'fixed', text: 'Built-in browser: on a Mac with Rustic\'s data folder moved to another drive, browser data now follows it instead of filling the internal disk.' },
+      { tag: 'fixed', text: 'Sends could stay on "Preparing" forever after launch when one MCP server never finished starting. MCP servers now start one at a time, and a turn waits at most 25 seconds for them; a slow server joins a later turn.' },
+    ],
+  },
+  {
     version: '0.8.8',
     date: 'December 2026',
     entries: [
