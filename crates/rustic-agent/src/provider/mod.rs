@@ -484,6 +484,27 @@ pub fn conversation_cache_key(config: &ProviderConfig, messages: &[Message]) -> 
     format!("rustic-{}", hex::encode(&digest[..12]))
 }
 
+/// Adds the per-conversation session ID that Command Code's API requires.
+/// No-op for every other host.
+pub fn with_command_code_session(
+    builder: reqwest::RequestBuilder,
+    url: &str,
+    config: &ProviderConfig,
+    messages: &[Message],
+) -> reqwest::RequestBuilder {
+    let is_command_code = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "api.commandcode.ai"))
+        .unwrap_or(false);
+    if !is_command_code {
+        return builder;
+    }
+    builder.header(
+        "CommandCode-Session-Id",
+        conversation_cache_key(config, messages),
+    )
+}
+
 /// True when `base_url` targets OpenRouter.
 pub fn is_openrouter(config: &ProviderConfig) -> bool {
     config
@@ -898,6 +919,49 @@ pub trait AiProvider: Send + Sync {
 #[cfg(test)]
 mod helper_tests {
     use super::*;
+
+    /// Session header a request to `url` would carry for this conversation.
+    fn command_code_session(url: &str, texts: &[&str]) -> Option<String> {
+        let messages: Vec<Message> = texts
+            .iter()
+            .map(|t| Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: t.to_string(),
+                }],
+            })
+            .collect();
+        with_command_code_session(reqwest::Client::new().post(url), url, &cfg(), &messages)
+            .build()
+            .unwrap()
+            .headers()
+            .get("CommandCode-Session-Id")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn command_code_requests_carry_a_stable_session_id() {
+        let url = "https://api.commandcode.ai/provider/v1/chat/completions";
+        let first = command_code_session(url, &["hello"]).expect("header is sent");
+        assert!(first.is_ascii() && first.len() <= 256);
+        assert_eq!(
+            Some(first.clone()),
+            command_code_session(url, &["hello", "second turn"])
+        );
+        assert_ne!(Some(first), command_code_session(url, &["other chat"]));
+    }
+
+    #[test]
+    fn session_id_is_not_sent_to_other_hosts() {
+        for url in [
+            "https://openrouter.ai/api/v1/chat/completions",
+            "https://api.openai.com/v1/responses",
+            "https://api.commandcode.ai.evil.com/v1/chat/completions",
+            "https://evil.com/api.commandcode.ai/chat/completions",
+        ] {
+            assert_eq!(None, command_code_session(url, &["hello"]), "{url}");
+        }
+    }
 
     fn cfg() -> ProviderConfig {
         serde_json::from_value(serde_json::json!({

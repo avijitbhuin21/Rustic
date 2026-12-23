@@ -129,6 +129,7 @@ impl OpenAiProvider {
             .post(&url)
             .header("Authorization", format!("Bearer {}", config.api_key))
             .header("Content-Type", "application/json");
+        let builder = super::with_command_code_session(builder, &url, config, messages);
         let resp = super::send_json_with_retry(
             builder,
             &mut body,
@@ -411,6 +412,7 @@ impl AiProvider for OpenAiProvider {
             .post(&url)
             .header("Authorization", format!("Bearer {}", config.api_key))
             .header("Content-Type", "application/json");
+        let builder = super::with_command_code_session(builder, &url, config, messages);
         let resp = super::send_json_with_retry(
             builder,
             &mut body,

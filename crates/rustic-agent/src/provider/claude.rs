@@ -280,6 +280,7 @@ impl AiProvider for ClaudeProvider {
             .header("x-api-key", &config.api_key)
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json");
+        request = super::with_command_code_session(request, url, config, messages);
 
         // Build comma-separated anthropic-beta header from all enabled betas.
         let mut betas: Vec<&str> = Vec::new();

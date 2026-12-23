@@ -2,6 +2,13 @@
 // dialog auto-shows it once when the running app version matches.
 export const CHANGELOG = [
   {
+    version: '0.8.10',
+    date: 'December 2026',
+    entries: [
+      { tag: 'fixed', text: 'Command Code: chats and voice input now send the session ID its API requires from 24 December 2026. Without it, requests are rejected.' },
+    ],
+  },
+  {
     version: '0.8.9',
     date: 'December 2026',
     entries: [

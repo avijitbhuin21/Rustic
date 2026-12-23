@@ -591,10 +591,16 @@ async fn chat_completions_once(
         });
     }
 
-    let resp = client()?
-        .post(&url)
-        .bearer_auth(api_key)
-        .json(&body)
+    let mut request = client()?.post(&url).bearer_auth(api_key).json(&body);
+    let is_command_code =
+        reqwest::Url::parse(&url).is_ok_and(|u| u.host_str() == Some("api.commandcode.ai"));
+    if is_command_code {
+        request = request.header(
+            "CommandCode-Session-Id",
+            format!("rustic-{}", uuid::Uuid::new_v4()),
+        );
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| format!("Transcription request failed: {e}"))?;
